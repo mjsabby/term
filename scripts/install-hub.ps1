@@ -287,14 +287,14 @@ Write-Host ""
 
 if ($generatedMachines.Count -gt 0) {
   Write-Host "machine entries written to hub.toml. To finish provisioning:"
-  Write-Host "  1. sudo hub-admin init-ca   (one-shot, creates the agent CA)"
+  Write-Host "  1. sudo hub-admin init-ca   (one-shot: ML-DSA-87 agent CA + hub agent-link cert)"
   Write-Host "  2. For each machine, issue a per-machine cert:"
   Write-Host ""
   foreach ($m in $generatedMachines) {
     Write-Host "  machine_id=$($m.Id)  label=$($m.Label)"
     Write-Host "    hub-admin issue-cert --id $($m.Id) --label '$($m.Label)'"
-    Write-Host "    # copy $($m.Id).crt + $($m.Id).key to the agent host, then run:"
-    Write-Host "      .\scripts\install-agent.ps1 -Hub $Domain`:$(($AgentBind -split ':')[-1]) -Cert $($m.Id).crt -Key $($m.Id).key"
+    Write-Host "    # copy $($m.Id).crt + $($m.Id).key + agent-ca.crt to the agent host, then run:"
+    Write-Host "      .\scripts\install-agent.ps1 -Hub $Domain`:$(($AgentBind -split ':')[-1]) -Cert $($m.Id).crt -Key $($m.Id).key -Ca agent-ca.crt"
     Write-Host ""
   }
 }

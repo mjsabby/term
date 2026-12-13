@@ -1,6 +1,61 @@
 # Plan
 
-## ✅ Phase 4.6 — Drop PSK auth, switch agent ↔ hub to client certs over TLS (just shipped)
+## ✅ Phase 4.8 — Built-in ACME client, P-384 (just shipped)
+
+- `rustls-acme` dropped (−48 crates in Cargo.lock, nothing added). New
+  `hub/src/acme/`: protocol (RFC 8555) adapted from certupdater — P-384
+  account key, ES384 JWS, POST-as-GET, `badNonce` retry, `tlsserver`
+  profile when offered; a minimal HTTPS/1.1 client (`http.rs`); and
+  TLS-ALPN-01 (RFC 8737) answered by `AcmeAcceptor`, which routes
+  `acme-tls/1`-only ClientHellos to a permissive challenge config and
+  everything else to the PQ browser config.
+- Fresh P-384 certificate key per order; cache in
+  `<data_dir>/acme/{account.key,<acme-host>.pem}` (0600); renew at 1/3
+  remaining lifetime; backoff 5 min → 6 h.
+- New knobs: `acme_directory`, `acme_ca_path` (private CAs / Pebble).
+- Verified end-to-end against Pebble v2.10.3 (`-strict`, 30% nonce
+  rejection): issuance, restart from cache, readable failure on an
+  unresolvable domain.
+
+## ✅ Phase 4.7 — Post-quantum crypto (shipped)
+
+Wire- AND on-disk-incompatible with Phase 4.6 installs (hard cutover:
+`hub-admin init-ca --rotate`, re-issue every agent cert, add
+`ca_path` to agent.toml).
+
+- **Agent link** (`common/src/agent_tls.rs`, shared by hub + agent):
+  TLS 1.3 only, SecP384r1MLKEM1024 only, AES-256-GCM only, ML-DSA-87
+  only. Agent switched from `ring` (no ML-KEM / ML-DSA) to aws-lc-rs.
+- **Agent PKI**: CA, agent leaves, and a new hub agent-link server cert
+  (`hub-agent.{crt,key}`, SAN `hub.term-agent.internal`) are all
+  ML-DSA-87 (rcgen `aws_lc_rs_unstable`). `agent_bind` no longer
+  reuses the browser (ACME) cert; agents pin the agent CA (`ca_path`)
+  instead of webpki-roots. Hub/hub-admin refuse an ECDSA CA.
+  `hub-admin init-ca` also issues the hub cert; `init-ca --rotate`
+  and `issue-hub-cert` added; `issue-cert` also writes `agent-ca.crt`.
+- **`/agent/connect`**: the WebSocket is now a byte pipe
+  (`common/src/ws_io.rs`) carrying the same mTLS session as
+  `agent_bind`. `X-Agent-Cert` / `X-Agent-Auth`, the replay cache and
+  the ±5-minute clock-skew requirement are gone. Motivation: ML-DSA
+  certs/signatures (~10 KB + ~6 KB base64) blow past common 8 KB
+  proxy header limits, and Microsoft Dev Tunnels only negotiates
+  classical X25519 — tunnelled agents now get end-to-end PQ anyway.
+- **Browser listener**: TLS 1.3 only; hybrid ML-KEM groups
+  (X25519MLKEM768 first). `tls_pq = "require"` (default) refuses
+  classical-only browsers; `"prefer"` allows fallback. ACME
+  TLS-ALPN-01 validation handshakes are exempt. Cert stays ECDSA (no
+  browser/public-CA ML-DSA support; Let's Encrypt MTCs ~2027).
+- Agent link has TLS session resumption disabled (a resumed TLS 1.3
+  handshake skips `AgentClientVerifier`, so revoked certs could get
+  back in). `hub-admin` hands `hub-agent.*` to the data_dir owner via
+  `fchown` on the tmp file before the rename (no chown-by-path in a
+  hub-user-writable dir).
+- Tests: in-memory rustls handshakes for both configs (PQ negotiated,
+  classical / TLS 1.2 / unlisted / revoked-then-resumed certs refused)
+  and a loopback `/agent/connect` end-to-end test (axum +
+  tokio-tungstenite).
+
+## ✅ Phase 4.6 — Drop PSK auth, switch agent ↔ hub to client certs over TLS (shipped)
 
 Wire- AND on-disk-incompatible with PSK installs. Old `hub.toml`
 files with `psk = "..."` fail to parse (`#[serde(deny_unknown_fields)]`
@@ -46,7 +101,7 @@ down the TCP connection at the TLS layer, before any application
 bytes flow. `handle_connection` only sees connections that already
 passed verification.
 
-### WSS-perimeter auth (X-Agent-Cert + X-Agent-Auth)
+### WSS-perimeter auth (X-Agent-Cert + X-Agent-Auth) — superseded in 4.7
 
 On `wss://…/agent/connect` the perimeter terminates TLS, so the hub
 can't see the client cert. The agent attaches two HTTP upgrade

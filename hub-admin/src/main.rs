@@ -5,9 +5,11 @@
 //!     hub-admin add-passkey '<blob>'
 //!     hub-admin add-passkey -      # read blob from stdin
 //!
-//! Agent mTLS provisioning (Phase 4.6):
+//! Agent mTLS provisioning (post-quantum: ML-DSA-87 everywhere):
 //!
-//!     hub-admin init-ca                          # one-shot, creates the agent CA
+//!     hub-admin init-ca                          # one-shot: agent CA + hub agent-link cert
+//!     hub-admin init-ca --rotate                 # replace the CA (e.g. a pre-PQ ECDSA one)
+//!     hub-admin issue-hub-cert                   # renew the hub's agent-link cert
 //!     hub-admin issue-cert --id alpha            # mint a per-machine cert
 //!     hub-admin list-certs
 //!     hub-admin revoke-cert --serial <hex>
@@ -24,7 +26,7 @@
 //! for `data_dir`, or `TERM_HUB_DATA_DIR` directly (overrides).
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,7 +34,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use serde::Deserialize;
 
-use term_common::agent_pki::ca::{self, DEFAULT_CA_DAYS, DEFAULT_LEAF_DAYS, agent_ca_cert_path};
+use term_common::agent_pki::ca::{
+    self, DEFAULT_CA_DAYS, DEFAULT_HUB_CERT_DAYS, DEFAULT_LEAF_DAYS, agent_ca_cert_path,
+};
+use term_common::agent_tls::HUB_TLS_NAME;
 use term_common::creds::{self, CredentialStore, StoredCredential};
 use term_common::envelope::{self, PasteBlob};
 use term_common::flock::FileLock;
@@ -42,26 +47,28 @@ use term_common::webauthn;
 const DEFAULT_HUB_CONFIG: &str = "/etc/term-hub/hub.toml";
 const DEFAULT_DATA_DIR: &str = "/var/lib/term-hub";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct HubConfigSlice {
     data_dir: Option<String>,
+    domain: Option<String>,
+}
+
+fn hub_config() -> HubConfigSlice {
+    let cfg_path = std::env::var("TERM_HUB_CONFIG").unwrap_or_else(|_| DEFAULT_HUB_CONFIG.into());
+    std::fs::read_to_string(&cfg_path)
+        .ok()
+        .and_then(|s| toml::from_str::<HubConfigSlice>(&s).ok())
+        .unwrap_or_default()
 }
 
 fn data_dir() -> PathBuf {
     if let Ok(d) = std::env::var("TERM_HUB_DATA_DIR") {
         return PathBuf::from(d);
     }
-    let cfg_path = std::env::var("TERM_HUB_CONFIG").unwrap_or_else(|_| DEFAULT_HUB_CONFIG.into());
-    match std::fs::read_to_string(&cfg_path) {
-        Ok(s) => match toml::from_str::<HubConfigSlice>(&s) {
-            Ok(c) => c
-                .data_dir
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR)),
-            Err(_) => PathBuf::from(DEFAULT_DATA_DIR),
-        },
-        Err(_) => PathBuf::from(DEFAULT_DATA_DIR),
-    }
+    hub_config()
+        .data_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_DIR))
 }
 
 fn main() -> ExitCode {
@@ -86,6 +93,7 @@ fn run() -> Result<()> {
         "remove" => cmd_remove(&args[1..]),
         "secret-info" => cmd_secret_info(),
         "init-ca" => cmd_init_ca(&args[1..]),
+        "issue-hub-cert" => cmd_issue_hub_cert(&args[1..]),
         "issue-cert" => cmd_issue_cert(&args[1..]),
         "list-certs" => cmd_list_certs(),
         "revoke-cert" => cmd_revoke_cert(&args[1..]),
@@ -109,9 +117,14 @@ fn usage() {
   hub-admin remove <LABEL_OR_CRED_ID>     remove a passkey
   hub-admin secret-info                   show HMAC secret fingerprint
 
-  hub-admin init-ca [--days N]            create the agent CA (one-shot)
+  hub-admin init-ca [--days N] [--rotate]
+                                          create the ML-DSA-87 agent CA + hub
+                                          agent-link cert (--rotate replaces an
+                                          existing CA; old files kept as *.bak)
+  hub-admin issue-hub-cert [--days N] [--dns NAME]...
+                                          (re)issue the hub's agent-link cert
   hub-admin issue-cert --id ID [--label L] [--days N] [--out-dir DIR]
-                                          mint a per-machine cert
+                                          mint a per-machine cert (+ agent-ca.crt)
   hub-admin list-certs                    list issued certs
   hub-admin revoke-cert (--serial HEX | --id MACHINE_ID)
                                           revoke matching certs
@@ -257,6 +270,7 @@ fn cmd_secret_info() -> Result<()> {
 
 fn cmd_init_ca(args: &[String]) -> Result<()> {
     let mut days = DEFAULT_CA_DAYS;
+    let mut rotate = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -265,15 +279,28 @@ fn cmd_init_ca(args: &[String]) -> Result<()> {
                     .parse()
                     .context("--days")?;
             }
+            "--rotate" => rotate = true,
             other => bail!("unknown flag: {other}"),
         }
         i += 1;
     }
     let dir = data_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create data_dir {}", dir.display()))?;
-    let ca = ca::init_ca(&dir, days).context("init CA")?;
+    let ca = if rotate {
+        // Hold the issued-certs lock: rotation moves issued-certs.json.
+        IssuedCertStore::ensure_lock_file(&dir).context("ensure issued-certs lock")?;
+        let _guard = FileLock::acquire_exclusive(&issued_certs_lock_path(&dir))
+            .context("flock issued-certs")?;
+        let (ca, backups) = ca::rotate_ca(&dir, days).context("rotate CA")?;
+        for b in &backups {
+            println!("moved aside: {}", b.display());
+        }
+        ca
+    } else {
+        ca::init_ca(&dir, days).context("init CA (use --rotate to replace an existing one)")?
+    };
     println!(
-        "ok: created agent CA at {} ({} days, ECDSA-P256, {} bytes DER)",
+        "ok: created agent CA at {} ({} days, ML-DSA-87, {} bytes DER)",
         agent_ca_cert_path(&dir).display(),
         days,
         ca.cert_der.as_ref().len(),
@@ -283,7 +310,80 @@ fn cmd_init_ca(args: &[String]) -> Result<()> {
         "  key:  {} (KEEP PRIVATE — only hub-admin needs read access)",
         ca::agent_ca_key_path(&dir).display(),
     );
+    issue_hub_cert_into(&dir, &ca, &default_hub_dns(), DEFAULT_HUB_CERT_DAYS)?;
+    if rotate {
+        println!();
+        println!("next: restart term-hub, re-issue every agent cert (hub-admin issue-cert),");
+        println!("      and install each agent's new cert + key + agent-ca.crt.");
+    }
     Ok(())
+}
+
+/// Extra DNS SANs for the hub agent-link cert: the hub's `domain`, when
+/// configured (informational; agents verify HUB_TLS_NAME).
+fn default_hub_dns() -> Vec<String> {
+    hub_config().domain.into_iter().collect()
+}
+
+fn cmd_issue_hub_cert(args: &[String]) -> Result<()> {
+    let mut days = DEFAULT_HUB_CERT_DAYS;
+    let mut dns: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--days" => {
+                days = next_arg(args, &mut i, "--days")?
+                    .parse()
+                    .context("--days")?;
+            }
+            "--dns" => dns.push(next_arg(args, &mut i, "--dns")?.into()),
+            other => bail!("unknown flag: {other}"),
+        }
+        i += 1;
+    }
+    if dns.is_empty() {
+        dns = default_hub_dns();
+    }
+    let dir = data_dir();
+    let signer = ca::load_ca_signer(&dir).context("load CA (run `hub-admin init-ca` first?)")?;
+    issue_hub_cert_into(&dir, &signer, &dns, days)?;
+    println!("  the hub picks it up on its next reload (tls_reload_interval_secs, default 1h)");
+    Ok(())
+}
+
+/// Issue the hub's agent-link cert and write it to
+/// `<data_dir>/hub-agent.{crt,key}` (replacing any previous one).
+fn issue_hub_cert_into(dir: &Path, signer: &ca::CaSigner, dns: &[String], days: u64) -> Result<()> {
+    let hub = ca::issue_hub_cert(signer, dns, days).context("issue hub agent-link cert")?;
+    let cert_path = ca::hub_agent_cert_path(dir);
+    let key_path = ca::hub_agent_key_path(dir);
+    // The hub service (owner of data_dir) must be able to read its key.
+    let owner = data_dir_owner(dir);
+    write_owned(&cert_path, hub.cert_pem.as_bytes(), 0o644, owner)?;
+    write_owned(&key_path, hub.key_pem.as_bytes(), 0o600, owner)?;
+    println!(
+        "ok: issued hub agent-link cert (ML-DSA-87, {days} days, SAN {})",
+        hub.dns_names.join(", ")
+    );
+    println!("  cert: {}", cert_path.display());
+    println!(
+        "  key:  {} (readable by the hub service only)",
+        key_path.display()
+    );
+    Ok(())
+}
+
+/// `(uid, gid)` of `data_dir` — the hub service user.
+#[cfg(unix)]
+fn data_dir_owner(data_dir: &Path) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = std::fs::metadata(data_dir).ok()?;
+    Some((dir.uid(), dir.gid()))
+}
+
+#[cfg(not(unix))]
+fn data_dir_owner(_data_dir: &Path) -> Option<(u32, u32)> {
+    None
 }
 
 fn cmd_issue_cert(args: &[String]) -> Result<()> {
@@ -331,6 +431,11 @@ fn cmd_issue_cert(args: &[String]) -> Result<()> {
         .with_context(|| format!("create out-dir {}", out_dir.display()))?;
     write_with_mode(&cert_path, issued.cert_pem.as_bytes(), 0o644)?;
     write_with_mode(&key_path, issued.key_pem.as_bytes(), 0o600)?;
+    // The agent pins the hub against this CA (`ca_path`).
+    let ca_out = out_dir.join(ca::AGENT_CA_CERT_FILE);
+    let ca_pem = std::fs::read(agent_ca_cert_path(&dir))
+        .with_context(|| format!("read {}", agent_ca_cert_path(&dir).display()))?;
+    write_with_mode(&ca_out, &ca_pem, 0o644)?;
 
     // Track the issuance in issued-certs.json so the hub will allow
     // this fingerprint at TLS-handshake time.
@@ -358,11 +463,15 @@ fn cmd_issue_cert(args: &[String]) -> Result<()> {
     });
     store.save_atomic(&dir).context("save issued-certs.json")?;
 
-    println!("ok: issued cert for machine_id={id}");
+    println!("ok: issued cert for machine_id={id} (ML-DSA-87)");
     println!("  cert:        {}", cert_path.display());
     println!(
         "  key:         {} (0600 — copy to the agent host)",
         key_path.display()
+    );
+    println!(
+        "  agent CA:    {} (copy to the agent host)",
+        ca_out.display()
     );
     println!("  fingerprint: {}", issued.fingerprint);
     println!("  serial:      {}", issued.serial_hex);
@@ -373,10 +482,12 @@ fn cmd_issue_cert(args: &[String]) -> Result<()> {
     println!();
     println!("agent.toml snippet:");
     println!();
-    println!("  hub        = \"<hub-host>:7700\"");
+    println!("  hub        = \"<hub-host>:7700\"   # or \"wss://<perimeter>/agent/connect\"");
     println!("  cert_path  = \"/etc/term-agent/agent.crt\"");
     println!("  key_path   = \"/etc/term-agent/agent.key\"");
-    println!("  tls        = \"on\"");
+    println!("  ca_path    = \"/etc/term-agent/agent-ca.crt\"");
+    println!();
+    println!("(the hub link verifies the hub as {HUB_TLS_NAME} against ca_path)");
     Ok(())
 }
 
@@ -453,8 +564,15 @@ fn next_arg<'a>(args: &'a [String], i: &mut usize, name: &str) -> Result<&'a str
         .ok_or_else(|| anyhow!("{name} expects a value"))
 }
 
-fn write_with_mode(path: &std::path::Path, contents: &[u8], _mode: u32) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+fn write_with_mode(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
+    write_owned(path, contents, mode, None)
+}
+
+/// Atomically write `path` (tmp file + rename). With `owner`, the tmp
+/// file is `fchown`ed *before* the rename, so we never chown by path in
+/// a directory the (less privileged) owner could plant a symlink in.
+fn write_owned(path: &Path, contents: &[u8], _mode: u32, _owner: Option<(u32, u32)>) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(
         ".{}.tmp",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp")
@@ -469,6 +587,19 @@ fn write_with_mode(path: &std::path::Path, contents: &[u8], _mode: u32) -> Resul
             .open(&tmp)
             .with_context(|| format!("create {}", tmp.display()))?;
         f.write_all(contents)?;
+        if let Some((uid, gid)) = _owner {
+            use std::os::unix::fs::MetadataExt;
+            let m = f.metadata()?;
+            if (m.uid(), m.gid()) != (uid, gid)
+                && let Err(e) = std::os::unix::fs::fchown(&f, Some(uid), Some(gid))
+            {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(anyhow!(
+                    "chown {} to the data_dir owner {uid}:{gid}: {e} (run hub-admin as root)",
+                    path.display()
+                ));
+            }
+        }
         f.sync_all()?;
     }
     #[cfg(not(unix))]

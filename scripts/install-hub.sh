@@ -60,7 +60,8 @@ Optional:
 
 After install:
   - edit any /etc/term-hub/hub.toml field if needed
-  - run \`sudo hub-admin init-ca\` to create the agent CA (one-shot)
+  - run \`sudo hub-admin init-ca\` to create the ML-DSA-87 agent CA + the
+    hub's agent-link cert (one-shot; the hub won't start without them)
   - add machines:  sudo scripts/add-machine.sh --id alpha --label alpha.lan
   - tail logs:     sudo journalctl -fu term-hub.service
 EOF
@@ -300,9 +301,10 @@ cat <<EOF
 
 next:
   - tail logs:  sudo journalctl -fu term-hub.service
-  - create the agent CA: sudo hub-admin init-ca
+  - create the agent CA + hub agent-link cert: sudo hub-admin init-ca
+    (upgrading from a pre-PQ install: sudo hub-admin init-ca --rotate)
   - add a machine: sudo scripts/add-machine.sh --id alpha --label alpha.lan
-    (this issues a per-machine cert under \$PWD/alpha.crt + alpha.key)
+    (this issues \$PWD/alpha.crt + alpha.key + agent-ca.crt)
   - then on each agent host, run:
-      sudo scripts/install-agent.sh --hub $DOMAIN:7700 --cert alpha.crt --key alpha.key
+      sudo scripts/install-agent.sh --hub $DOMAIN:7700 --cert alpha.crt --key alpha.key --ca agent-ca.crt
 EOF

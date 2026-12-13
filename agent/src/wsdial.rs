@@ -1,58 +1,46 @@
 //! WebSocket *client* dial path: lets the agent reach the hub through an
 //! HTTP/WS-only perimeter (e.g. a Microsoft Dev Tunnel) instead of a raw
-//! TCP/TLS connection to `agent_bind`. Selected when `hub` is a `ws://`
-//! or `wss://` URL.
+//! TCP connection to `agent_bind`. Selected when `hub` is a `ws://` or
+//! `wss://` URL.
 //!
-//! Authentication: the agent attaches two HTTP headers on every WS
-//! upgrade so the hub can verify it without an mTLS handshake (which
-//! is impossible end-to-end through a TLS-terminating perimeter):
+//! The WebSocket is only a pipe (`term_common::ws_io`): inside it the
+//! agent runs the *same* post-quantum mTLS handshake as on the raw path
+//! (TLS 1.3, SecP384r1MLKEM1024, ML-DSA-87, hub pinned to the agent CA),
+//! then the length-delimited frame mux. The perimeter only ever sees
+//! ciphertext of that inner session, and its own (outer) TLS may be
+//! classical — Dev Tunnels only negotiates X25519 — without weakening
+//! the hub link.
 //!
-//! - `X-Agent-Cert: <base64-no-pad of leaf cert DER>`
-//! - `X-Agent-Auth: <unix_secs>.<nonce>.<ECDSA-P256 sig>` over a
-//!   domain-separated payload that includes the Host header. The hub
-//!   verifies signature freshness against a small replay cache so a
-//!   tunnel-eavesdropper can't replay the assertion.
-//!
-//! On top of that, the WS upgrade request also carries the legacy
-//! perimeter token header (`X-Tunnel-Authorization: tunnel <token>` by
-//! default) so the tunnel lets the dial through. TLS for `wss` reuses
-//! the agent's existing rustls (ring) connector, so tungstenite needs
-//! no TLS feature of its own — avoiding a second crypto provider in
-//! the binary.
+//! The upgrade request carries the perimeter token header
+//! (`X-Tunnel-Authorization: tunnel <token>` by default) so the tunnel
+//! lets the dial through.
 
-use std::io;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
-use futures_util::sink::SinkExt;
-use futures_util::stream::{SplitSink, SplitStream, StreamExt};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::client_async_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{debug, info};
 
-use term_common::agent_pki::{
-    HEADER_AGENT_AUTH, HEADER_AGENT_CERT, WS_AUTH_NONCE_LEN, ws_auth_payload,
-};
-use term_common::frame::{Frame, FrameError};
-use term_common::random;
-use term_common::transport::{FrameRecv, FrameSend, frame_from_ws_payload};
+use term_common::transport::{ByteStreamRecv, ByteStreamSend};
+use term_common::ws_io::{MAX_WS_MESSAGE, WsByteStream, WsIn};
 
 use crate::ResolvedConfig;
 
-/// Dial `cfg.hub` (a ws/wss URL) and run the agent mux over the
-/// resulting WebSocket. `sessions` is the process-wide session manager
-/// (owned by `main`), shared across reconnects so shells persist.
+/// Dial `cfg.hub` (a ws/wss URL), run the hub-link mTLS inside the
+/// WebSocket, and run the agent mux over it. `sessions` is the
+/// process-wide session manager (owned by `main`), shared across
+/// reconnects so shells persist.
 pub async fn run_ws(
     cfg: Arc<ResolvedConfig>,
-    tls: tokio_rustls::TlsConnector,
     sessions: Arc<crate::session::SessionManager>,
 ) -> Result<()> {
     let url = url::Url::parse(&cfg.hub).with_context(|| format!("parse hub url {}", cfg.hub))?;
@@ -72,13 +60,12 @@ pub async fn run_ws(
     let port = url
         .port_or_known_default()
         .unwrap_or(if secure { 443 } else { 80 });
+    let link = crate::build_link_connector(&cfg)?;
 
     // Build the WS upgrade request (Host/Upgrade/Sec-WebSocket-* are
-    // filled in by `into_client_request`) and attach (a) the perimeter
+    // filled in by `into_client_request`) and attach the perimeter
     // token header, read fresh on every reconnect so a rotated token
-    // is used; and (b) the agent's mTLS-equivalent assertion
-    // (X-Agent-Cert + X-Agent-Auth) so the hub can authenticate us
-    // through the TLS-terminating perimeter.
+    // is used.
     let mut request = cfg
         .hub
         .as_str()
@@ -88,92 +75,61 @@ pub async fn run_ws(
         request.headers_mut().insert(name, value);
         debug!("attached perimeter auth header to ws upgrade");
     }
-    let host = request
-        .uri()
-        .host()
-        .ok_or_else(|| anyhow!("ws upgrade uri has no host"))?
-        .to_string();
-    let (cert_header, auth_header) = agent_auth_headers(&cfg, &host)?;
-    request
-        .headers_mut()
-        .insert(HeaderName::from_static(HEADER_AGENT_CERT), cert_header);
-    request
-        .headers_mut()
-        .insert(HeaderName::from_static(HEADER_AGENT_AUTH), auth_header);
+    let ws_config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_WS_MESSAGE))
+        .max_frame_size(Some(MAX_WS_MESSAGE));
 
-    debug!("dialing {} (websocket, tls={})", cfg.hub, secure);
+    debug!("dialing {} (websocket, outer tls={})", cfg.hub, secure);
     let tcp = TcpStream::connect((host_for_tcp.as_str(), port))
         .await
-        .with_context(|| format!("tcp connect {host}:{port}"))?;
+        .with_context(|| format!("tcp connect {host_for_tcp}:{port}"))?;
     tcp.set_nodelay(true).ok();
 
     if secure {
+        let outer = crate::build_outer_connector(&cfg)?;
         let sn = ServerName::try_from(cfg.server_name.clone())
             .context("server_name must be a valid DNS name")?;
-        let tls_stream = tls.connect(sn, tcp).await.context("tls handshake")?;
-        let (ws, _resp) = client_async_with_config(request, tls_stream, None)
+        let tls_stream = outer
+            .connect(sn, tcp)
+            .await
+            .context("outer tls handshake")?;
+        let (ws, _resp) = client_async_with_config(request, tls_stream, Some(ws_config))
             .await
             .context("websocket handshake")?;
-        info!(host = %cfg.server_name, "agent connected over wss");
-        drive(ws, sessions).await
+        info!(host = %cfg.server_name, "websocket to hub open (wss)");
+        drive(ws, &link, sessions).await
     } else {
-        let (ws, _resp) = client_async_with_config(request, tcp, None)
+        let (ws, _resp) = client_async_with_config(request, tcp, Some(ws_config))
             .await
             .context("websocket handshake")?;
-        info!(host = %cfg.server_name, "agent connected over ws");
-        drive(ws, sessions).await
+        info!(host = %host_for_tcp, "websocket to hub open (ws)");
+        drive(ws, &link, sessions).await
     }
 }
 
 async fn drive<S>(
-    ws: WebSocketStream<S>,
+    ws: tokio_tungstenite::WebSocketStream<S>,
+    link: &tokio_rustls::TlsConnector,
     sessions: Arc<crate::session::SessionManager>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (sink, stream) = ws.split();
-    crate::run_session(sessions, WsRecv(stream), WsSend(sink)).await
+    let io = WsByteStream::new(ws, classify, Message::Binary);
+    let tls = crate::connect_link(link, io).await?;
+    let (r, w) = tokio::io::split(tls);
+    crate::run_session(sessions, ByteStreamRecv(r), ByteStreamSend(w)).await
 }
 
-/// Build the X-Agent-Cert and X-Agent-Auth header values for the WS
-/// upgrade to `host`. Generates a fresh 16-byte nonce per upgrade and
-/// signs the canonical `ws_auth_payload(host, now, nonce)` bytes with
-/// the agent's PKCS#8 ECDSA-P256 key using ring.
-fn agent_auth_headers(cfg: &ResolvedConfig, host: &str) -> Result<(HeaderValue, HeaderValue)> {
-    use ring::rand::SystemRandom;
-    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-
-    let leaf = cfg
-        .cert_chain
-        .first()
-        .ok_or_else(|| anyhow!("cert_chain is empty"))?;
-    let cert_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(leaf.as_ref());
-
-    let mut nonce = [0u8; WS_AUTH_NONCE_LEN];
-    random::fill(&mut nonce);
-    let nonce_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
-
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock before unix epoch")?
-        .as_secs();
-    let payload = ws_auth_payload(host, now, &nonce);
-
-    let rng = SystemRandom::new();
-    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &cfg.key_pkcs8, &rng)
-        .map_err(|e| anyhow!("load PKCS#8 ECDSA key: {e:?}"))?;
-    let sig = kp
-        .sign(&rng, &payload)
-        .map_err(|_| anyhow!("ring ECDSA sign failed"))?;
-    let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig.as_ref());
-
-    let auth_value = format!("{now}.{nonce_b64}.{sig_b64}");
-    let cert_header =
-        HeaderValue::from_str(&cert_b64).context("encode X-Agent-Cert header value")?;
-    let auth_header =
-        HeaderValue::from_str(&auth_value).context("encode X-Agent-Auth header value")?;
-    Ok((cert_header, auth_header))
+fn classify(m: Message) -> WsIn {
+    match m {
+        Message::Binary(b) => WsIn::Data(b),
+        Message::Close(_) => WsIn::Close,
+        Message::Text(_) => WsIn::Invalid,
+        // tungstenite answers pings itself; raw frames never surface
+        // from a client stream.
+        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => WsIn::Skip,
+    }
 }
 
 /// Cached perimeter token + its parsed expiry.
@@ -250,46 +206,6 @@ fn jwt_exp(token: &str) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(exp))
 }
 
-/// [`FrameRecv`] over the read half of a tungstenite WebSocket.
-struct WsRecv<S>(SplitStream<WebSocketStream<S>>);
-
-impl<S> FrameRecv for WsRecv<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    async fn recv(&mut self) -> Result<Option<(Frame, u64)>, FrameError> {
-        loop {
-            match self.0.next().await {
-                Some(Ok(Message::Binary(data))) => return frame_from_ws_payload(&data).map(Some),
-                // Clean close / end of stream / transport error -> EOF.
-                Some(Ok(Message::Close(_))) | None => return Ok(None),
-                Some(Err(_)) => return Ok(None),
-                // Ping/Pong/Text/raw-Frame aren't part of our protocol.
-                Some(Ok(_)) => continue,
-            }
-        }
-    }
-}
-
-/// [`FrameSend`] over the write half of a tungstenite WebSocket.
-struct WsSend<S>(SplitSink<WebSocketStream<S>, Message>);
-
-impl<S> FrameSend for WsSend<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    async fn send(&mut self, bytes: Vec<u8>) -> io::Result<()> {
-        self.0
-            .send(Message::Binary(bytes.into()))
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))
-    }
-    async fn close(&mut self) {
-        let _ = self.0.send(Message::Close(None)).await;
-        let _ = self.0.close().await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,7 +230,6 @@ mod tests {
     fn test_cfg(token_file: Option<String>) -> ResolvedConfig {
         ResolvedConfig {
             hub: "wss://example.test/agent/connect".into(),
-            tls_on: true,
             server_name: "example.test".into(),
             shell: "/bin/sh".into(),
             limits: crate::Limits::default(),
@@ -323,7 +238,8 @@ mod tests {
             tunnel_auth_scheme: "tunnel".into(),
             tunnel_token_cache: std::sync::Mutex::new(None),
             cert_chain: vec![],
-            key_pkcs8: vec![],
+            key: rustls::pki_types::PrivateKeyDer::Pkcs8(Vec::new().into()),
+            ca_path: "agent-ca.crt".into(),
             hub_ca_path: None,
         }
     }

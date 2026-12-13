@@ -4,10 +4,9 @@
 //! restarting the hub.
 //!
 //! Implementation: a [`DynamicResolver`] wraps the live `CertifiedKey`
-//! in an `RwLock`. The same resolver is plugged into the rustls
-//! `ServerConfig` used by both the browser listener and the agent
-//! listener, so renewals propagate to both endpoints on the next
-//! TLS handshake.
+//! in an `RwLock`, so renewals take effect on the next TLS handshake.
+//! Also used for the hub's agent-link cert (`hub-agent.{crt,key}`),
+//! renewed with `hub-admin issue-hub-cert`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -38,7 +37,7 @@ impl DynamicResolver {
         *self.inner.write().expect("resolver poisoned") = ck;
     }
 
-    fn current(&self) -> Arc<CertifiedKey> {
+    pub(crate) fn current(&self) -> Arc<CertifiedKey> {
         self.inner.read().expect("resolver poisoned").clone()
     }
 }

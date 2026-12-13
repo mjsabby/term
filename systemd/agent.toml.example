@@ -4,36 +4,36 @@
 ## The agent dials the hub. No inbound port is opened on this host.
 
 ## Where to reach the hub. Two transports, chosen by the value's form:
-##   - raw TCP/TLS mux (same network as the hub):  "host:port"
+##   - raw TCP (same network as the hub):          "host:port"
 ##   - WebSocket through an HTTP/WS perimeter (Dev Tunnel, SSO proxy),
 ##     so the agent can live anywhere:             "wss://<host>/agent/connect"
+## Either way the hub link is the same post-quantum mTLS session (TLS 1.3,
+## SecP384r1MLKEM1024, ML-DSA-87); over wss it runs *inside* the
+## WebSocket, so the perimeter only sees ciphertext.
 hub         = "term.xyz.com:7700"
 # hub       = "wss://abc-8080.usw2.devtunnels.ms/agent/connect"
 
-## Agent client cert + key. Issue with `sudo hub-admin issue-cert
-## --id <machine_id>` on the HUB host, then scp the produced
+## Agent client cert + key (ML-DSA-87). Issue with `sudo hub-admin
+## issue-cert --id <machine_id>` on the HUB host, then scp the produced
 ## `<machine_id>.crt` + `<machine_id>.key` here. The machine_id is
-## bound by the cert's SAN URN — there's no `machine_id =` knob
-## anymore. Re-issue with --days N to control validity (default 365).
+## bound by the cert's SAN URN. Re-issue with --days N to control
+## validity (default 365).
 cert_path   = "/etc/term-agent/agent.crt"
 key_path    = "/etc/term-agent/agent.key"
 
-## Optional: PEM file containing the CA that signed the HUB's *server*
-## cert. Only needed when the hub uses `tls = "files"` with a private
-## / self-signed cert chain; for `tls = "acme"` (Let's Encrypt) the
-## default webpki-roots trust store is correct and this field can be
-## left commented.
+## Required: the hub's agent CA (`agent-ca.crt`, written next to the
+## cert by `hub-admin issue-cert`, or `hub-admin show-ca`). The only
+## trust anchor for the hub's identity on the hub link — public CAs
+## are never trusted there, and the hub is verified as
+## `hub.term-agent.internal`, so dialing it by IP or alias just works.
+ca_path     = "/etc/term-agent/agent-ca.crt"
+
+## wss:// hubs only — the *outer* HTTPS hop to the URL (perimeter, or
+## the hub's browser listener). PEM CA(s) for that HTTPS cert when it
+## isn't publicly trusted (default: webpki-roots), and the name to
+## verify it as (default: the URL host). Not used for host:port hubs.
 # hub_ca_path = "/etc/term-agent/hub-server-ca.pem"
-
-## TLS mode. The cert-based scheme REQUIRES TLS to the hub (or wss://
-## to a TLS-terminating perimeter). "off" is accepted with a warning
-## but no raw transport will work.
-tls         = "on"
-
-## Cert-verification target. Defaults to the host portion of `hub`.
-## Override if you need to point at the hub by IP while validating its
-## DNS-named cert.
-# server_name = "term.xyz.com"
+# server_name = "abc-8080.usw2.devtunnels.ms"
 
 ## Shell spawned in a fresh PTY by the in-agent session manager.
 ## Defaults to $SHELL / /bin/sh on Unix, and %ComSpec% / cmd.exe on

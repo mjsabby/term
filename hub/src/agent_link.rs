@@ -7,13 +7,15 @@
 //!
 //! ## Lifecycle
 //!
-//! 1. Acceptor accepts TCP and wraps with rustls. The rustls config
-//!    plugs in [`crate::client_verifier::AgentClientVerifier`], so
-//!    any handshake without a valid + allowed client cert tears down
-//!    the TCP connection BEFORE we ever reach this module.
-//! 2. After a successful handshake, the acceptor extracts the leaf
-//!    cert's SAN URN and calls [`handle_connection`] with the
-//!    already-authenticated `machine_id`.
+//! 1. [`accept_and_serve`] runs the post-quantum mTLS handshake
+//!    ([`crate::agent_tls`]) over a raw TCP socket (`agent_bind`) or
+//!    over the `/agent/connect` WebSocket byte stream. The rustls
+//!    config plugs in [`crate::client_verifier::AgentClientVerifier`],
+//!    so any handshake without a valid + allowed client cert is torn
+//!    down before a single application byte flows.
+//! 2. After a successful handshake it extracts the leaf cert's SAN
+//!    URN and calls [`handle_connection`] with the already-
+//!    authenticated `machine_id`.
 //! 3. [`handle_connection`] reads the agent's `Hello` frame for
 //!    version negotiation, registers an [`AgentLink`] in
 //!    `AppState.agents`, then runs the read/write pump until either
@@ -34,12 +36,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use term_common::agent_pki::ca::extract_machine_id_from_san;
+use term_common::agent_tls::HANDSHAKE_TIMEOUT;
 use term_common::frame::{Body, Frame, FrameType, HELLO_VERSION, HelloPayload, KILL_STATUS_OK};
 use term_common::prio::{PrioTx, prio_channel};
 use term_common::transport::{ByteStreamRecv, ByteStreamSend, FrameRecv, FrameSend};
@@ -313,12 +317,10 @@ impl Drop for StreamGuard {
 /// Run the hello/auth/pump loop for one agent connection. Returns when
 /// the agent disconnects or any protocol error occurs.
 ///
-/// `machine_id` is the already-authenticated identity (cert SAN URN
-/// on the raw mTLS path, X-Agent-Cert SAN on the WSS-perimeter path).
-/// This function does NOT do any cert validation of its own — it
-/// trusts the caller to have already torn down any unauthenticated
-/// connection at the TLS layer (raw path) or at the HTTP-upgrade
-/// layer (WSS path).
+/// `machine_id` is the already-authenticated identity (the client
+/// cert's SAN URN). This function does NOT do any cert validation of
+/// its own — [`accept_and_serve`] only calls it after the mTLS
+/// handshake succeeded.
 pub async fn handle_connection<FR, FW>(
     state: AppState,
     mut reader: FR,
@@ -535,20 +537,55 @@ where
     Ok(())
 }
 
-/// Acceptor task for the agent listener. Always TLS (mTLS, with a
-/// custom client-cert verifier passed in); never accepts plain TCP
-/// because the auth scheme requires a client cert. After a successful
-/// handshake we pull the leaf cert's SAN URN as the agent's
-/// authenticated identity and pass it into `handle_connection`.
-pub async fn run_acceptor(
-    state: AppState,
-    cfg: Arc<HubConfig>,
-    tls: tokio_rustls::TlsAcceptor,
-) -> anyhow::Result<()> {
+/// Run the agent-link mTLS handshake over `io` (TCP or the
+/// `/agent/connect` WebSocket byte stream), then serve the agent mux on
+/// the authenticated session. The handshake is bounded by
+/// [`HANDSHAKE_TIMEOUT`].
+pub async fn accept_and_serve<IO>(state: AppState, io: IO, peer: String) -> anyhow::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let acceptor = state.agent_tls.clone();
+    let tls = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(io))
+        .await
+        .map_err(|_| anyhow!("tls handshake timeout ({HANDSHAKE_TIMEOUT:?})"))?
+        .context("tls accept")?;
+    // The handshake ran our AgentClientVerifier (chain + fingerprint +
+    // SAN), so we only get here with a valid cert; we still need the
+    // SAN URN for `handle_connection`.
+    let machine_id =
+        peer_machine_id(&tls).context("extract machine_id from authenticated peer cert")?;
+    {
+        let (_, sess) = tls.get_ref();
+        debug!(
+            machine = %machine_id,
+            peer = %peer,
+            kx = ?sess.negotiated_key_exchange_group().map(|g| g.name()),
+            suite = ?sess.negotiated_cipher_suite().map(|s| s.suite()),
+            "agent link handshake complete"
+        );
+    }
+    let (r, w) = tokio::io::split(tls);
+    handle_connection(
+        state,
+        ByteStreamRecv(r),
+        ByteStreamSend(w),
+        machine_id,
+        peer,
+    )
+    .await
+}
+
+/// Acceptor task for the raw agent listener (`agent_bind`). Always
+/// mTLS ([`AppState::agent_tls`]); never accepts plain TCP.
+pub async fn run_acceptor(state: AppState, cfg: Arc<HubConfig>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(&cfg.agent_bind)
         .await
         .with_context(|| format!("bind agent_bind {}", cfg.agent_bind))?;
-    info!("agent listener up on {} (mTLS)", cfg.agent_bind);
+    info!(
+        "agent listener up on {} (mTLS: TLS 1.3, SecP384r1MLKEM1024, ML-DSA-87)",
+        cfg.agent_bind
+    );
 
     loop {
         let (sock, peer) = match listener.accept().await {
@@ -560,29 +597,10 @@ pub async fn run_acceptor(
         };
         let _ = sock.set_nodelay(true);
         let state = state.clone();
-        let acceptor = tls.clone();
         let peer = peer.to_string();
         tokio::spawn(async move {
-            let result: anyhow::Result<()> = async {
-                // The TLS handshake itself runs our AgentClientVerifier,
-                // so we get here only if chain + fingerprint + SAN are
-                // valid. We still need the SAN URN for `handle_connection`.
-                let tls = acceptor.accept(sock).await.context("tls accept")?;
-                let machine_id = peer_machine_id(&tls)
-                    .context("extract machine_id from authenticated peer cert")?;
-                let (r, w) = tokio::io::split(tls);
-                handle_connection(
-                    state,
-                    ByteStreamRecv(r),
-                    ByteStreamSend(w),
-                    machine_id,
-                    peer,
-                )
-                .await
-            }
-            .await;
-            if let Err(e) = result {
-                warn!(error = %e, "agent connection failed");
+            if let Err(e) = accept_and_serve(state, sock, peer.clone()).await {
+                warn!(peer = %peer, error = format!("{e:#}"), "agent connection failed");
             }
         });
     }
@@ -593,7 +611,7 @@ pub async fn run_acceptor(
 /// the cert against our `AgentClientVerifier`, so this MUST succeed —
 /// any error here would mean rustls accepted a connection without a
 /// peer cert despite the verifier being `client_auth_mandatory()`.
-fn peer_machine_id(tls: &tokio_rustls::server::TlsStream<tokio::net::TcpStream>) -> Result<String> {
+fn peer_machine_id<IO>(tls: &tokio_rustls::server::TlsStream<IO>) -> Result<String> {
     let (_io, sess) = tls.get_ref();
     let certs = sess
         .peer_certificates()

@@ -26,9 +26,17 @@ toml             = "1"
 p256             = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 rustls-pemfile   = "2"
 rustls-pki-types = "1"
-rcgen            = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
+## One crypto provider (aws-lc-rs) everywhere: it is the only rustls
+## provider with ML-KEM (hybrid PQ key exchange) and ML-DSA (FIPS 204).
+rustls           = { version = "0.23.49", default-features = false, features = ["aws-lc-rs", "std"] }
+webpki           = { version = "0.103", package = "rustls-webpki", default-features = false, features = ["std", "aws-lc-rs"] }
+## `aws_lc_rs_unstable` gates rcgen's ML-DSA (`PKCS_ML_DSA_87`) support.
+rcgen            = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "aws_lc_rs_unstable", "x509-parser"] }
 x509-parser      = "0.18"
-ring             = "0.17"
+aws-lc-rs        = "1"
+futures-core     = "0.3"
+futures-sink     = "0.3"
+bytes            = "1"
 
 [profile.release]
 lto = "thin"

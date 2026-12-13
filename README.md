@@ -8,23 +8,26 @@ multiple browsers can attach to the same session, with one *controller*
 holding the input/resize lease and the rest as read-only viewers.
 
 ```
-Browser  --HTTPS/WSS-->  Hub  <==mTLS+mux==  Agent  --PTY-->  $SHELL
-       (WebAuthn, tabs)        ^                ^
-                          accepts on       dials hub on
-                          agent_bind       agent_bind
-                          (reuses ACME     (verifies hub
-                           cert + agent     hostname,
-                           CA verifier)     presents
-                                            client cert)
+Browser  --HTTPS/WSS-->  Hub  <==PQ mTLS+mux==  Agent  --PTY-->  $SHELL
+ (WebAuthn, tabs;          ^                     ^
+  TLS 1.3 +           accepts on            dials agent_bind, or
+  X25519MLKEM768)     agent_bind and        wss://…/agent/connect
+                      /agent/connect        (mTLS runs inside the WS);
+                      (hub-agent cert,      pins the agent CA,
+                       ML-DSA-87)           ML-DSA-87 client cert
 ```
+
+All agent ↔ hub traffic is post-quantum: TLS 1.3 with hybrid
+SecP384r1MLKEM1024 key exchange and ML-DSA-87 certificates on both
+sides — see [Post-quantum cryptography](#post-quantum-cryptography).
 
 ## Crates
 
 | crate      | binary       | role                                            |
 |------------|--------------|-------------------------------------------------|
-| `common`   | —            | wire frame (mux), credential store, envelope    |
+| `common`   | —            | wire frame (mux), PQ TLS policy, agent PKI, credential store, envelope |
 | `agent`    | `term-agent` | dials hub, runs mux, in-agent session manager (drops tmux dep) |
-| `hub`      | `term-hub`   | HTTPS+ACME, WebAuthn, agent acceptor, WS proxy, embedded SPA |
+| `hub`      | `term-hub`   | HTTPS + built-in ACME client, WebAuthn, agent acceptor, WS proxy, embedded SPA |
 | `hub-admin`| `hub-admin`  | OOB passkey registration CLI on the hub host    |
 | `term-dl`  | `term-dl`    | helper run inside the shell to ship a file from the agent host to the browser as a download |
 
@@ -46,11 +49,12 @@ One persistent connection per agent carries any number of session
 streams. The same framing is used between browser and hub over WS,
 with `stream_id` pinned to 0 (the WS itself demultiplexes).
 
-The agent↔hub link runs over either a length-delimited TCP/TLS byte
-stream (raw `agent_bind`) or, when the agent dials a `wss://…` hub, one
-frame per binary WebSocket message — same frames, full mux (`stream_id`
-not pinned), so the rest of the protocol is identical on both
-transports.
+The agent↔hub link is a length-delimited byte stream inside a
+post-quantum mTLS session, carried either directly over TCP (raw
+`agent_bind`) or, when the agent dials a `wss://…` hub, *inside* the
+WebSocket (binary messages carry TLS ciphertext, not frames) — same
+frames, full mux (`stream_id` not pinned), so the rest of the protocol
+is identical on both transports.
 
 ```
 [stream_id:u32 BE][type:u8][len:u32 BE][payload:len]    (9-byte header)
@@ -159,10 +163,10 @@ Hello payload (JSON):
 ```
 
 The Hello frame is version-only as of `HELLO_VERSION = 2`. The agent's
-identity (`machine_id`) is bound at the transport layer — by the
-client cert's `urn:term-agent:<machine_id>` SAN URN on the raw mTLS
-path, or by the `X-Agent-Cert` + `X-Agent-Auth` upgrade headers on
-the WSS-perimeter path. v1 (PSK auth) is wire-incompatible.
+identity (`machine_id`) is bound at the transport layer by the client
+cert's `urn:term-agent:<machine_id>` SAN URN in the mTLS handshake, on
+both transports. v1 (PSK auth) is wire-incompatible, and so are pre-PQ
+(ECDSA / `X-Agent-Auth` header) agents.
 
 ## Authentication & trust
 
@@ -180,20 +184,24 @@ refresh discards it and forces re-auth. Sent via:
 
 **No cookies, no localStorage.** Tab layout lives in the URL fragment.
 
-**Agent ↔ Hub.** Mutual TLS with a private per-deployment CA. The
-hub creates the CA explicitly via `hub-admin init-ca`; per-machine
-certs are minted with `hub-admin issue-cert --id <machine_id>` and
-signed by that CA. The agent presents its leaf cert during the TLS
-handshake; the hub verifies (a) the chain to its CA, (b) the
-fingerprint against an allow-list in `<data_dir>/issued-certs.json`,
-and (c) the SAN URN `urn:term-agent:<machine_id>` — all three live
-inside a custom `rustls::ClientCertVerifier`, so a mismatch tears
-down the TCP connection at the TLS-handshake layer before any
-application bytes flow.
+**Agent ↔ Hub.** Mutual TLS with a private per-deployment ML-DSA-87
+CA. The hub creates the CA explicitly via `hub-admin init-ca`, which
+also issues the hub's own agent-link server cert
+(`<data_dir>/hub-agent.{crt,key}`, SAN `hub.term-agent.internal`);
+per-machine certs are minted with `hub-admin issue-cert --id
+<machine_id>` and signed by the same CA. The agent pins the hub
+against that CA (`ca_path`) — public CAs are never trusted on the hub
+link — and presents its leaf cert during the TLS handshake; the hub
+verifies (a) the chain to its CA, (b) the fingerprint against an
+allow-list in `<data_dir>/issued-certs.json`, and (c) the SAN URN
+`urn:term-agent:<machine_id>` — all three live inside a custom
+`rustls::ClientCertVerifier`, so a mismatch tears down the connection
+at the TLS-handshake layer before any application bytes flow.
 
 The hub never holds the CA's private key — `agent-ca.key` is owned
 0600 by whoever ran `init-ca` (typically root), so a hub-process
-compromise cannot mint new agent certs.
+compromise cannot mint new agent certs. (`hub-agent.key` is handed to
+the data_dir owner, i.e. the hub service user, which must read it.)
 
 Revoke a stolen cert with `hub-admin revoke-cert --serial <hex>`
 (or `--id <machine_id>` to revoke all certs for a machine). The hub
@@ -202,17 +210,35 @@ effect without a hub restart.
 
 When the agent dials the hub through a TLS-terminating perimeter
 (`wss://…/agent/connect` via a Microsoft Dev Tunnel, SSO reverse
-proxy, …) the hub can't see the client cert, so the agent attaches
-two HTTP upgrade headers carrying the equivalent assertion:
+proxy, …) the WebSocket is only a pipe: the agent runs the *same*
+mTLS handshake inside it, so authentication is identical on both
+transports and the perimeter only ever sees ciphertext of the inner
+post-quantum session.
 
-- `X-Agent-Cert: <base64-no-pad of leaf cert DER>`
-- `X-Agent-Auth: <unix_secs>.<nonce_b64u>.<ECDSA-P256 sig>`
+### Post-quantum cryptography
 
-The signature covers a domain-separated payload that includes the
-`Host:` header, so a tunnel-eavesdropper can't replay the assertion
-against a different hub. A `(fingerprint, nonce)` replay cache
-defeats replay against the same hub within the timestamp skew window
-(±5 minutes).
+| Link | Key exchange | Certificates / signatures |
+|------|--------------|---------------------------|
+| Agent ↔ hub (`agent_bind` and `/agent/connect`) | TLS 1.3 only, **SecP384r1MLKEM1024** only (hybrid P-384 + ML-KEM-1024), AES-256-GCM only; classical clients are refused | **ML-DSA-87** (FIPS 204) for the agent CA, every agent cert, and the hub's agent-link cert; nothing else is accepted |
+| Browser ↔ hub (`tls = "acme"` / `"files"`) | TLS 1.3 only; **X25519MLKEM768** (also SecP256r1MLKEM768, SecP384r1MLKEM1024). `tls_pq = "require"` (default) refuses classical-only browsers; `"prefer"` falls back to X25519 / P-384 / P-256 | ECDSA **P-384** from Let's Encrypt (built-in ACME client; the account key is P-384 too) / your files (prefer P-384) |
+| Through a perimeter (Dev Tunnel, SSO proxy) | Outer hop: whatever the perimeter negotiates (Microsoft Dev Tunnels: classical X25519 only). Agents: the inner hub link above, end to end | — |
+
+Why the browser certificate isn't post-quantum: ML-KEM is a key
+exchange, not a certificate algorithm, and no browser or public CA
+accepts ML-DSA certificates yet (Let's Encrypt plans Merkle Tree
+Certificates, targeting early 2027). Signatures only matter at
+handshake time, while recorded traffic is protected by the hybrid key
+exchange. Let's Encrypt TLS-ALPN-01 validation handshakes are exempt
+from `tls_pq = "require"` (the hub answers handshakes offering only
+the `acme-tls/1` ALPN with its own permissive config and closes them;
+they carry no user data). Browsers reaching
+the hub through a Dev Tunnel get the tunnel's classical TLS — only
+agents get end-to-end PQ through a perimeter.
+
+Unchanged and already quantum-safe: bearer tokens and the HMAC
+registration secret (256-bit symmetric). Passkeys stay ES256 —
+authenticators don't offer PQ algorithms yet, and they are only used
+at login time.
 
 ### Registration (out-of-band paste)
 
@@ -318,20 +344,20 @@ sudo ./scripts/install-hub.sh \
     --email  ops@xyz.com
 # (defaults to ACME staging; pass --prod once it works)
 
-# 2b. One-shot: create the agent CA. The hub refuses to start without
-#     this. The CA private key is owned 0600 by the running user; the
-#     hub service user does NOT get read access, so a hub compromise
-#     can't mint new agent certs.
+# 2b. One-shot: create the ML-DSA-87 agent CA + the hub's agent-link
+#     cert. The hub refuses to start without them. The CA private key
+#     is owned 0600 by the running user; the hub service user does NOT
+#     get read access, so a hub compromise can't mint new agent certs.
 sudo hub-admin init-ca
 
 # 3. For every machine you want to reach, on the hub host:
 sudo ./scripts/add-machine.sh --id alpha --label alpha.lan --reload
-# -> writes alpha.crt + alpha.key in $PWD and prints the install-agent
-#    command. Copy the two files to the agent host.
+# -> writes alpha.crt + alpha.key + agent-ca.crt in $PWD and prints the
+#    install-agent command. Copy the three files to the agent host.
 
 # 4. On each agent host, paste the printed command:
 sudo ./scripts/install-agent.sh --hub term.xyz.com:7700 \
-    --cert alpha.crt --key alpha.key
+    --cert alpha.crt --key alpha.key --ca agent-ca.crt
 # Optional: --user youruser to run the agent unprivileged.
 ```
 
@@ -351,19 +377,20 @@ sudo install -m 640 systemd/hub.toml.example   /etc/term-hub/hub.toml
 sudo install -m 640 systemd/agent.toml.example /etc/term-agent/agent.toml
 sudo chown -R term-hub:term-hub /etc/term-hub
 
-# Create the agent CA (one-shot; writes to /var/lib/term-hub/agent-ca.*).
+# Create the agent CA + hub agent-link cert (one-shot; writes
+# /var/lib/term-hub/agent-ca.* and hub-agent.*).
 sudo hub-admin init-ca
 
-# Per agent: issue a cert, copy the .crt + .key to the agent host.
+# Per agent: issue a cert, copy the .crt + .key + agent-ca.crt to the agent host.
 sudo hub-admin issue-cert --id alpha --label alpha.lan
-# -> writes alpha.crt + alpha.key in $PWD
+# -> writes alpha.crt + alpha.key + agent-ca.crt in $PWD
 
 # The SPA is embedded into the term-hub binary; nothing to copy.
 sudo install -m 644 systemd/term-hub.service   /etc/systemd/system/
 sudo install -m 644 systemd/term-agent.service /etc/systemd/system/
 
 # Edit /etc/term-hub/hub.toml (domain, rp_id, acme_email, machines).
-# Edit /etc/term-agent/agent.toml (hub address, cert_path, key_path).
+# Edit /etc/term-agent/agent.toml (hub address, cert_path, key_path, ca_path).
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now term-hub.service       # on the hub host
@@ -372,6 +399,47 @@ sudo systemctl enable --now term-agent.service     # on each agent host
 
 Then browse to `https://term.<your-domain>/`, register a passkey,
 paste the blob on the hub host, log in.
+
+### Certificates with `tls = "acme"`
+
+The hub has its own ACME client (`hub/src/acme/`, protocol code adapted
+from certupdater) — no ACME crate:
+
+- Account key and certificate keys are **ECDSA P-384**; requests are
+  signed ES384. A fresh certificate key is generated for every order.
+- Domain validation is **TLS-ALPN-01** on the browser listener, so the
+  hub must be reachable from the internet on port 443 for `domain`
+  (no DNS API or port 80 needed).
+- State lives in `<data_dir>/acme/`: `account.key` and one
+  `<acme-server-host>.pem` (certificate key + chain) per ACME server,
+  both 0600. A cached certificate is served immediately on restart.
+- Renewal starts when a third of the certificate's lifetime remains;
+  failures are logged (with the CA's reason) and retried with backoff
+  from 5 minutes up to 6 hours.
+- `acme_directory` / `acme_ca_path` point the hub at another ACME CA
+  (e.g. a private step-ca, or Pebble for testing).
+
+Upgrading from a build that used rustls-acme: the old `cached_*`
+files in `<data_dir>/acme/` are ignored (delete them at will); the hub
+orders a new P-384 certificate on first start.
+
+### Upgrading from a pre-post-quantum install
+
+The PQ upgrade is a hard cutover: pre-PQ agents (ECDSA certs, `ring`)
+cannot talk to a PQ hub, and the hub refuses to start with an ECDSA
+agent CA. On the hub host, after installing the new binaries:
+
+```sh
+sudo hub-admin init-ca --rotate     # old CA, issued-certs.json, hub cert -> *.bak
+sudo systemctl restart term-hub
+sudo hub-admin issue-cert --id alpha --label alpha.lan   # per machine
+```
+
+Then reinstall each agent with its new `alpha.crt` + `alpha.key` +
+`agent-ca.crt` (`install-agent.sh --ca agent-ca.crt …`, which writes
+`ca_path` into agent.toml). Renew the hub's agent-link cert before it
+expires (default 1 year) with `sudo hub-admin issue-hub-cert`; the hub
+re-reads it every `tls_reload_interval_secs`.
 
 ### Windows agent
 
@@ -384,13 +452,14 @@ is hand-rolled (no `openssl-sys`).
 # 1. Build (release, MSVC toolchain — install Rust via https://rustup.rs).
 .\scripts\build.ps1
 
-# 2. From an elevated PowerShell on the agent host. The .crt + .key
-#    files come from `hub-admin issue-cert --id win-laptop` on your
-#    hub host; scp them over first.
+# 2. From an elevated PowerShell on the agent host. The .crt + .key +
+#    agent-ca.crt files come from `hub-admin issue-cert --id win-laptop`
+#    on your hub host; scp them over first.
 .\scripts\install-agent.ps1 `
     -Hub        term.xyz.com:7700 `
     -Cert       'win-laptop.crt' `
     -Key        'win-laptop.key' `
+    -Ca         'agent-ca.crt' `
     -Shell      'C:\Windows\System32\cmd.exe'
 ```
 
@@ -399,7 +468,8 @@ The script:
 - Installs `term-agent.exe` (and `term-dl.exe` if built) to
   `%ProgramFiles%\term-agent\`.
 - Copies the cert + key into `%ProgramData%\term-agent\agent.{crt,key}`
-  (key 0600 / Administrators + run-as-user read).
+  (key 0600 / Administrators + run-as-user read) and the agent CA into
+  `%ProgramData%\term-agent\agent-ca.crt`.
 - Writes `%ProgramData%\term-agent\agent.toml` with a tight ACL
   (SYSTEM + Administrators full control, the run-as user read-only).
 - Registers a Scheduled Task `term-agent` that runs at the run-as
@@ -503,21 +573,22 @@ have to choose.
 
 #### Agents anywhere: dialing the hub over WebSocket
 
-The raw `agent_bind` (7700) is a plain TCP/mux socket, so it only works
-when the agent shares a network with the hub — a Dev Tunnel forwards
+The raw `agent_bind` (7700) is a TCP socket, so it only works when the
+agent shares a network with the hub — a Dev Tunnel forwards
 HTTP/WebSocket, not arbitrary TCP. To put an agent on a machine that
 can only reach the hub *through* the tunnel, point its `hub` at the
 tunnel's `wss://…/agent/connect` URL instead of a `host:port`. The hub
-serves the same agent mux over a WebSocket route (`GET /agent/connect`,
-exposed on both listeners); each frame is one binary message. One
-tunnel-fronted hub can then serve agents on any machine that can reach
-the tunnel and present its access token.
+serves a WebSocket route (`GET /agent/connect`, exposed on both
+listeners) that is just a pipe for the same post-quantum mTLS session
++ agent mux. One tunnel-fronted hub can then serve agents on any
+machine that can reach the tunnel and present its access token.
 
 ```toml
 ## agent.toml on a remote machine
 hub               = "wss://abc-8080.usw2.devtunnels.ms/agent/connect"
 cert_path         = "/etc/term-agent/agent.crt"
 key_path          = "/etc/term-agent/agent.key"
+ca_path           = "/etc/term-agent/agent-ca.crt"
 ## Perimeter (tunnel) token. Sent as `X-Tunnel-Authorization: tunnel
 ## <token>` on the WS upgrade. Tunnel tokens lapse hourly, so the agent
 ## caches it and only re-reads this file when it's near expiry (parsed
@@ -527,16 +598,18 @@ tunnel_token_file = "/run/term-agent/tunnel.token"
 ```
 
 Transport is chosen by the `hub` value's scheme: `ws://` / `wss://`
-⇒ WebSocket; a bare `host:port` ⇒ the original raw mTLS path. Auth
-is layered: the **tunnel's** access policy gates who can reach
-`/agent/connect`, and the agent's **client cert + signed assertion**
-(in the `X-Agent-Cert` + `X-Agent-Auth` headers) gates which
-`machine_id` it may register as — exactly the same allowlist /
-revocation logic as the raw mTLS path, just bridged across the
-TLS-terminating perimeter. Because the WS route carries no browser
-`Origin` header, it isn't affected by the hub's origin check; and
-unlike the browser `WebSocket` API, the agent's native client *can*
-set custom headers, so no query-string token is needed.
+⇒ WebSocket; a bare `host:port` ⇒ raw TCP. Auth is layered: the
+**tunnel's** access policy gates who can reach `/agent/connect`, and
+the agent's **client cert**, presented in the mTLS handshake that runs
+inside the WebSocket, gates which `machine_id` it may register as —
+exactly the same verifier, allowlist and revocation logic as the raw
+path. The tunnel terminates only the *outer* TLS (Microsoft Dev
+Tunnels negotiates classical X25519); terminal traffic stays
+end-to-end post-quantum encrypted between agent and hub, and the
+tunnel can neither read nor inject it. Because the WS route carries no
+browser `Origin` header, it isn't affected by the hub's origin check;
+and unlike the browser `WebSocket` API, the agent's native client
+*can* set custom headers, so no query-string token is needed.
 
 The token is read only from `tunnel_token_file` (an env var would be no
 use — tunnel tokens expire hourly and a process's environment can't be
@@ -582,7 +655,7 @@ the same data-preservation defaults; pass `--purge-data` /
 `-PurgeData` to also wipe state):
 
 ```sh
-sudo ./scripts/install-agent.sh --hub … --cert alpha.crt --key alpha.key --clean
+sudo ./scripts/install-agent.sh --hub … --cert alpha.crt --key alpha.key --ca agent-ca.crt --clean
 sudo ./scripts/install-hub.sh   --domain … --email …                    --clean
 sudo ./scripts/install-hub.sh   --domain … --email …  --clean --purge-data  # full reset
 ```
@@ -593,9 +666,10 @@ sudo ./scripts/install-hub.sh   --domain … --email …  --clean --purge-data  
   signed by its agent CA AND whose SHA-256 fingerprint is in
   `<data_dir>/issued-certs.json` AND whose SAN URN matches the entry.
   All three checks run inside a custom `rustls::ClientCertVerifier`,
-  so any mismatch tears down the TCP connection at the TLS-handshake
-  layer. The agent trusts whoever serves a valid cert for the hub's
-  domain. The WebAuthn flow protects the browser ↔ hub side.
+  so any mismatch tears down the connection at the TLS-handshake
+  layer. The agent trusts only a hub cert issued by the same agent CA
+  (`ca_path`), never a public CA. The WebAuthn flow protects the
+  browser ↔ hub side.
 - **CA key isolation.** `<data_dir>/agent-ca.key` is created by
   `hub-admin init-ca` running as root, mode 0600. The hub service
   user (`term-hub`) reads only `agent-ca.crt`, never the key — so
@@ -603,7 +677,9 @@ sudo ./scripts/install-hub.sh   --domain … --email …  --clean --purge-data  
 - **Cert revocation.** `hub-admin revoke-cert --serial <hex>` (or
   `--id <machine_id>`) removes entries from `issued-certs.json`. The
   hub polls that file every 30s and the new policy applies to all
-  subsequent TLS handshakes without a restart. Active connections
+  subsequent TLS handshakes without a restart. (TLS session
+  resumption is disabled on the agent link, so every connection runs
+  the full cert check — a revoked cert can't resume an old session.) Active connections
   using the now-revoked cert keep running until the agent
   reconnects — restart `term-hub.service` (or kill the agent) to
   force immediate cutoff.
@@ -613,7 +689,7 @@ sudo ./scripts/install-hub.sh   --domain … --email …  --clean --purge-data  
   network). The hub itself does not authenticate callers on this
   socket. The `Origin:` check is still enforced. (The agent-side
   `/agent/connect` route on this listener is still authenticated by
-  client cert via the `X-Agent-Cert` + `X-Agent-Auth` headers.)
+  the agent's client cert in the mTLS handshake inside the WebSocket.)
 - **rp_id scope.** `rp_id = xyz.com` shares credentials across sibling
   subdomains. Set `rp_id = term.xyz.com` for stricter scoping.
 - **SecurityKey vs Passkey.** We use `SecurityKey` so login is touch
@@ -622,11 +698,11 @@ sudo ./scripts/install-hub.sh   --domain … --email …  --clean --purge-data  
   manually — delete the file and the hub regenerates it on next start.
   Existing credentials keep working (the secret only protects
   registration envelopes).
-- **WS-perimeter replay window.** ±5 minutes of clock skew, defeated
-  by a `(fingerprint, nonce)` cache held for 10 minutes. Within that
-  window, a captured `X-Agent-Auth` can't be replayed against the
-  same hub (cached nonce) or against a different hub (signed payload
-  binds the `Host:` header).
+- **Perimeters.** A TLS-terminating perimeter in front of
+  `/agent/connect` sees only ciphertext of the inner agent ↔ hub
+  session and cannot impersonate either side (it holds no key from
+  the agent CA). It does see browser traffic on the no-auth listener,
+  which it terminates.
 
 ## Layout
 

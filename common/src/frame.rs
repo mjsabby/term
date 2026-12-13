@@ -182,9 +182,8 @@ pub enum FrameType {
     /// Connection-level greeting, agent -> hub, sent as the FIRST frame
     /// on stream 0. Payload is JSON: `{ "version": u32 }`. The agent's
     /// identity is bound by the client certificate at TLS-handshake
-    /// time (raw transport) or by the X-Agent-Cert / X-Agent-Auth
-    /// upgrade headers (WSS-perimeter transport), so the Hello payload
-    /// no longer needs to carry it.
+    /// time (on both transports), so the Hello payload doesn't need
+    /// to carry it.
     Hello = 6,
     /// Begins a chunked file paste from the browser. Stream-scoped
     /// (stream_id != 0). Browser → hub → agent only. Payload:
@@ -1367,8 +1366,7 @@ pub fn is_valid_session_id(s: &str) -> bool {
 /// As of `HELLO_VERSION = 2` (Phase 4.6 mTLS migration) the payload
 /// carries nothing but the protocol version. The agent's identity
 /// (`machine_id`) is bound by the client cert verified at TLS-
-/// handshake time on the raw transport, or by the `X-Agent-Cert` +
-/// `X-Agent-Auth` upgrade headers on the WSS-perimeter transport.
+/// handshake time (on `agent_bind` and inside `/agent/connect`).
 /// Hubs running version 1 (PSK auth) reject version 2 and vice versa,
 /// so the bump is the wire-version signal for the auth scheme change.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

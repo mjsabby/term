@@ -12,11 +12,13 @@ path = "src/main.rs"
 
 [dependencies]
 tokio              = { workspace = true }
-tokio-rustls       = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-rustls             = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
+## aws-lc-rs: needed for ML-KEM-1024 key exchange + ML-DSA-87 certs on
+## the hub link (ring has neither). `tls12` only matters for the outer
+## TLS to a wss:// perimeter; the hub link itself is TLS 1.3-only.
+tokio-rustls       = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+rustls             = { workspace = true, features = ["tls12"] }
 rustls-pemfile     = { workspace = true }
 webpki-roots       = "1"
-ring               = { workspace = true }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow             = { workspace = true }
@@ -29,8 +31,8 @@ url                = { workspace = true }
 futures-util       = { version = "0.3", default-features = false }
 ## WebSocket *client* for dialing the hub through an HTTP/WS perimeter
 ## (Dev Tunnel). `handshake` only — we bring our own TLS via tokio-rustls
-## (ring), so no native-tls / rustls feature here (avoids a second crypto
-## provider in the binary).
+## (aws-lc-rs), so no native-tls / rustls feature here (avoids a second
+## crypto provider in the binary).
 tokio-tungstenite  = { version = "0.30", default-features = false, features = ["handshake"] }
 term-common        = { path = "../common", default-features = false }
 

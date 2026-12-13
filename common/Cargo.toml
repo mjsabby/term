@@ -9,7 +9,7 @@ publish.workspace = true
 [features]
 ## `hub` pulls in p256 (ECDSA verify) + serde_json for our hand-rolled
 ## webauthn + credential-store + envelope code AND the agent-mTLS
-## helpers (CA load/issue, peer-cert SAN extraction, WS auth verify).
+## helpers (ML-DSA-87 CA / cert issuance, peer-cert SAN extraction).
 ## Enabled by default so hub + hub-admin keep working unchanged. The
 ## agent disables it with `default-features = false` so it doesn't drag
 ## p256 / rcgen / x509-parser into the tiny Windows binary it doesn't
@@ -29,12 +29,16 @@ p256        = { workspace = true, optional = true }
 tokio       = { workspace = true }
 rustls-pemfile   = { workspace = true }
 rustls-pki-types = { workspace = true }
+## Agent-link TLS policy (`agent_tls`) + WebSocket byte-stream adapter
+## (`ws_io`), shared by hub and agent so both ends stay in lockstep.
+rustls      = { workspace = true }
+webpki      = { workspace = true }
+futures-core = { workspace = true }
+futures-sink = { workspace = true }
+bytes       = { workspace = true }
 rcgen       = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 time        = { version = "0.3", default-features = false, features = ["std"], optional = true }
-
-[dev-dependencies]
-ring        = "0.17"
 
 ## `libc` is only used by the Unix-only `flock` module. Keeping it
 ## target-gated avoids a useless Windows dependency.

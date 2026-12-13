@@ -1,17 +1,26 @@
-//! Hub-side mTLS primitives: CA generation, leaf-cert issuance, peer
-//! cert SAN extraction, and WS-perimeter signature verification.
+//! Hub-side mTLS primitives: CA generation, leaf / hub cert issuance,
+//! algorithm checks, and peer cert SAN extraction.
 //!
 //! Compiled only when the `hub` feature is on (i.e. into `term-hub`
 //! and `hub-admin`; not into the lean `term-agent` binary). Brings
 //! in `rcgen` + `x509-parser`.
 //!
-//! ## CA layout on disk
+//! Every key and signature in this PKI is ML-DSA-87 (FIPS 204,
+//! security category 5). The hub link only accepts ML-DSA-87 (see
+//! [`crate::agent_tls`]), so [`load_ca_cert`] / [`load_ca_signer`]
+//! refuse a CA of any other algorithm (e.g. a pre-PQ ECDSA CA) with a
+//! pointer to `hub-admin init-ca --rotate`.
+//!
+//! ## Layout on disk
 //!
 //! - `<data_dir>/agent-ca.crt` — PEM, 0644. Loaded by the hub at
 //!   startup ([`load_ca_cert`]).
 //! - `<data_dir>/agent-ca.key` — PEM, 0600. Loaded by hub-admin only
 //!   ([`load_ca_signer`]). The hub service user must NOT have read
 //!   access.
+//! - `<data_dir>/hub-agent.crt` + `hub-agent.key` — the hub's
+//!   agent-link server cert ([`issue_hub_cert`]), served on
+//!   `agent_bind` and inside `/agent/connect`. Readable by the hub.
 
 use std::fs;
 use std::io;
@@ -19,18 +28,26 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SerialNumber, string::Ia5String,
+    KeyUsagePurpose, PKCS_ML_DSA_87, SanType, SerialNumber, SignatureAlgorithm, string::Ia5String,
 };
 use rustls_pki_types::CertificateDer;
 use time::OffsetDateTime;
 
-use super::{MACHINE_URN_PREFIX, WS_AUTH_NONCE_LEN, WS_AUTH_SKEW_SECS, cert_fingerprint};
+use super::{MACHINE_URN_PREFIX, cert_fingerprint};
+use crate::agent_tls::HUB_TLS_NAME;
 
 pub const AGENT_CA_CERT_FILE: &str = "agent-ca.crt";
 pub const AGENT_CA_KEY_FILE: &str = "agent-ca.key";
+pub const HUB_AGENT_CERT_FILE: &str = "hub-agent.crt";
+pub const HUB_AGENT_KEY_FILE: &str = "hub-agent.key";
+
+/// Signature algorithm for every key in the agent PKI.
+static PKI_ALG: &SignatureAlgorithm = &PKCS_ML_DSA_87;
+/// id-ml-dsa-87 (NIST CSOR, RFC 9881): both the SPKI algorithm and the
+/// certificate signature algorithm of every cert in the agent PKI.
+pub const ML_DSA_87_OID: &str = "2.16.840.1.101.3.4.3.19";
 
 /// Default CA validity (10 years). The CA outlives every leaf it'll
 /// ever sign; rotation = re-init + re-issue everything.
@@ -38,12 +55,21 @@ pub const DEFAULT_CA_DAYS: u64 = 365 * 10;
 /// Default per-machine leaf validity (1 year). Tune via
 /// `hub-admin issue-cert --days`.
 pub const DEFAULT_LEAF_DAYS: u64 = 365;
+/// Default hub agent-link cert validity (1 year). Renew with
+/// `hub-admin issue-hub-cert`; the hub hot-reloads it.
+pub const DEFAULT_HUB_CERT_DAYS: u64 = 365;
 
 pub fn agent_ca_cert_path(data_dir: &Path) -> PathBuf {
     data_dir.join(AGENT_CA_CERT_FILE)
 }
 pub fn agent_ca_key_path(data_dir: &Path) -> PathBuf {
     data_dir.join(AGENT_CA_KEY_FILE)
+}
+pub fn hub_agent_cert_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(HUB_AGENT_CERT_FILE)
+}
+pub fn hub_agent_key_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(HUB_AGENT_KEY_FILE)
 }
 
 /// Result of [`init_ca`] / [`load_ca_signer`].
@@ -80,8 +106,18 @@ pub struct IssuedCert {
     pub not_after_unix: u64,
 }
 
+/// Result of [`issue_hub_cert`].
+pub struct IssuedHubCert {
+    pub cert_pem: String,
+    pub key_pem: String,
+    /// DNS SANs baked into the cert ([`HUB_TLS_NAME`] first).
+    pub dns_names: Vec<String>,
+    /// Unix-secs notAfter.
+    pub not_after_unix: u64,
+}
+
 /// Create the agent CA at `<data_dir>/agent-ca.{crt,key}`. Refuses to
-/// overwrite an existing cert or key. Generates ECDSA-P256.
+/// overwrite an existing cert or key. Generates ML-DSA-87.
 ///
 /// Permissions: cert 0644, key 0600 on Unix. Both files end up
 /// owned by whoever runs `hub-admin init-ca` (typically root); the
@@ -104,14 +140,10 @@ pub fn init_ca(data_dir: &Path, validity_days: u64) -> Result<CaSigner> {
     fs::create_dir_all(data_dir)
         .with_context(|| format!("create data_dir {}", data_dir.display()))?;
 
-    let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generate CA keypair")?;
+    let key = KeyPair::generate_for(PKI_ALG).context("generate CA keypair")?;
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![
-        KeyUsagePurpose::KeyCertSign,
-        KeyUsagePurpose::CrlSign,
-        KeyUsagePurpose::DigitalSignature,
-    ];
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     let (nb, na) = clock_window(validity_days)?;
     params.not_before = nb;
     params.not_after = na;
@@ -138,8 +170,65 @@ pub fn init_ca(data_dir: &Path, validity_days: u64) -> Result<CaSigner> {
     })
 }
 
+/// Replace the agent CA: move the current CA cert + key, the
+/// issued-certs allowlist, and the hub agent-link cert aside as
+/// `<name>.<unix_secs>.bak`, then [`init_ca`] a fresh ML-DSA-87 CA.
+/// Every agent cert (and the hub agent-link cert) must be re-issued
+/// afterwards. Returns the new CA plus the backup paths created.
+pub fn rotate_ca(data_dir: &Path, validity_days: u64) -> Result<(CaSigner, Vec<PathBuf>)> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("clock before unix epoch")?
+        .as_secs();
+    let mut backups = Vec::new();
+    for path in [
+        agent_ca_cert_path(data_dir),
+        agent_ca_key_path(data_dir),
+        crate::issued_certs::issued_certs_path(data_dir),
+        hub_agent_cert_path(data_dir),
+        hub_agent_key_path(data_dir),
+    ] {
+        if !path.exists() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| anyhow!("non-UTF-8 path {}", path.display()))?;
+        let bak = path.with_file_name(format!("{name}.{stamp}.bak"));
+        fs::rename(&path, &bak)
+            .with_context(|| format!("move {} -> {}", path.display(), bak.display()))?;
+        backups.push(bak);
+    }
+    let ca = init_ca(data_dir, validity_days)?;
+    Ok((ca, backups))
+}
+
+/// Require `cert_der` to be an ML-DSA-87 cert (SPKI and signature).
+/// `what` names the cert in the error.
+pub fn ensure_ml_dsa_87(cert_der: &[u8], what: &str) -> Result<()> {
+    use x509_parser::prelude::FromDer;
+    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
+        .map_err(|e| anyhow!("parse {what}: {e}"))?;
+    let spki_alg = cert
+        .tbs_certificate
+        .subject_pki
+        .algorithm
+        .algorithm
+        .to_id_string();
+    let sig_alg = cert.signature_algorithm.algorithm.to_id_string();
+    if spki_alg != ML_DSA_87_OID || sig_alg != ML_DSA_87_OID {
+        bail!(
+            "{what} is not ML-DSA-87 (key {spki_alg}, signature {sig_alg}); the agent link \
+             is post-quantum only — run `hub-admin init-ca --rotate`, then re-issue every \
+             agent cert"
+        );
+    }
+    Ok(())
+}
+
 /// Load the CA cert (PEM) only. Used by the hub at startup; never
-/// touches the private key.
+/// touches the private key. Refuses a non-ML-DSA-87 CA.
 pub fn load_ca_cert(data_dir: &Path) -> Result<CertificateDer<'static>> {
     let path = agent_ca_cert_path(data_dir);
     let pem = fs::read(&path)
@@ -153,7 +242,9 @@ pub fn load_ca_cert(data_dir: &Path) -> Result<CertificateDer<'static>> {
             chain.len()
         );
     }
-    Ok(chain.remove(0))
+    let cert = chain.remove(0);
+    ensure_ml_dsa_87(cert.as_ref(), &format!("agent CA {}", path.display()))?;
+    Ok(cert)
 }
 
 /// Load the CA cert + private key, ready to sign new leaves. Used by
@@ -175,10 +266,14 @@ pub fn load_ca_signer(data_dir: &Path) -> Result<CaSigner> {
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("{} has no CERTIFICATE", cert_path.display()))?;
+    ensure_ml_dsa_87(
+        cert_der.as_ref(),
+        &format!("agent CA {}", cert_path.display()),
+    )?;
     Ok(CaSigner { cert_der, issuer })
 }
 
-/// Issue a new ECDSA-P256 leaf cert for `machine_id`, signed by `ca`.
+/// Issue a new ML-DSA-87 leaf cert for `machine_id`, signed by `ca`.
 /// The cert carries `urn:term-agent:<machine_id>` as a URI SAN — this
 /// is the canonical identity bound by the hub at TLS handshake.
 pub fn issue_machine_cert(
@@ -191,8 +286,7 @@ pub fn issue_machine_cert(
     let urn = format!("{MACHINE_URN_PREFIX}{machine_id}");
     let urn_ia5 = Ia5String::try_from(urn).map_err(|e| anyhow!("URN not IA5: {e}"))?;
 
-    let leaf_key =
-        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generate leaf keypair")?;
+    let leaf_key = KeyPair::generate_for(PKI_ALG).context("generate leaf keypair")?;
 
     let mut params = CertificateParams::default();
     let (nb, na) = clock_window(validity_days)?;
@@ -200,10 +294,7 @@ pub fn issue_machine_cert(
     params.not_after = na;
     params.is_ca = IsCa::ExplicitNoCa;
     params.subject_alt_names = vec![SanType::URI(urn_ia5)];
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyAgreement,
-    ];
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     params.distinguished_name = {
         let mut dn = rcgen::DistinguishedName::new();
@@ -235,39 +326,52 @@ pub fn issue_machine_cert(
     })
 }
 
-/// Verify `unix_secs` is within [`WS_AUTH_SKEW_SECS`] of `now_unix`.
-pub fn check_ws_auth_timestamp(now_unix: u64, ts: u64) -> Result<()> {
-    let diff = ts.abs_diff(now_unix);
-    if diff > WS_AUTH_SKEW_SECS {
-        bail!("auth timestamp out of range: |now-ts|={diff}s > {WS_AUTH_SKEW_SECS}s");
+/// Issue the hub's agent-link server cert (ML-DSA-87, EKU serverAuth),
+/// signed by `ca`. SANs: [`HUB_TLS_NAME`] (what agents verify) plus
+/// `extra_dns` (informational, e.g. the hub's public domain).
+pub fn issue_hub_cert(
+    ca: &CaSigner,
+    extra_dns: &[String],
+    validity_days: u64,
+) -> Result<IssuedHubCert> {
+    let mut dns_names = vec![HUB_TLS_NAME.to_string()];
+    for name in extra_dns {
+        if !dns_names.contains(name) {
+            dns_names.push(name.clone());
+        }
     }
-    Ok(())
-}
+    let mut sans = Vec::with_capacity(dns_names.len());
+    for name in &dns_names {
+        let ia5 = Ia5String::try_from(name.as_str())
+            .map_err(|e| anyhow!("DNS name {name:?} not IA5: {e}"))?;
+        sans.push(SanType::DnsName(ia5));
+    }
 
-/// Parse the `<unix_secs>.<nonce_b64u>.<sig_b64u>` body of the
-/// `X-Agent-Auth` header.
-pub fn parse_ws_auth_header(value: &str) -> Result<(u64, Vec<u8>, Vec<u8>)> {
-    let mut parts = value.splitn(3, '.');
-    let ts_str = parts.next().ok_or_else(|| anyhow!("missing timestamp"))?;
-    let nonce_str = parts.next().ok_or_else(|| anyhow!("missing nonce"))?;
-    let sig_str = parts.next().ok_or_else(|| anyhow!("missing signature"))?;
-    if parts.next().is_some() {
-        bail!("X-Agent-Auth has too many fields");
-    }
-    let ts: u64 = ts_str.parse().context("parse timestamp as u64")?;
-    let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(nonce_str.as_bytes())
-        .context("decode nonce")?;
-    if nonce.len() != WS_AUTH_NONCE_LEN {
-        bail!(
-            "nonce length {} != expected {WS_AUTH_NONCE_LEN}",
-            nonce.len()
-        );
-    }
-    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(sig_str.as_bytes())
-        .context("decode signature")?;
-    Ok((ts, nonce, sig))
+    let key = KeyPair::generate_for(PKI_ALG).context("generate hub keypair")?;
+    let mut params = CertificateParams::default();
+    let (nb, na) = clock_window(validity_days)?;
+    params.not_before = nb;
+    params.not_after = na;
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.subject_alt_names = sans;
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.distinguished_name = {
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(DnType::CommonName, "term-hub agent link");
+        dn
+    };
+    params.serial_number = Some(random_serial());
+
+    let cert = params
+        .signed_by(&key, &ca.issuer)
+        .context("sign hub cert with CA")?;
+    Ok(IssuedHubCert {
+        cert_pem: cert.pem(),
+        key_pem: key.serialize_pem(),
+        dns_names,
+        not_after_unix: u64::try_from(na.unix_timestamp().max(0)).unwrap_or(0),
+    })
 }
 
 /// Extract the canonical `urn:term-agent:<machine_id>` from a cert's
@@ -300,64 +404,6 @@ pub fn extract_machine_id_from_san(cert_der: &[u8]) -> Result<String> {
         found.ok_or_else(|| anyhow!("cert SAN does not include {MACHINE_URN_PREFIX}<id> URI"))?;
     validate_machine_id(&id)?;
     Ok(id)
-}
-
-/// Verify an ECDSA-P256-SHA256 fixed-length signature over `payload`
-/// using the public key from a P-256 leaf cert (`cert_der`). Used by
-/// the WS-perimeter auth path on the hub side. Sig MUST be the
-/// 64-byte fixed-length encoding produced by ring's
-/// `ECDSA_P256_SHA256_FIXED_SIGNING` — *not* DER.
-pub fn verify_p256_signature(cert_der: &[u8], payload: &[u8], sig: &[u8]) -> Result<()> {
-    use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
-
-    let spki = extract_spki_uncompressed_p256(cert_der)?;
-    let vk = VerifyingKey::from_sec1_bytes(&spki)
-        .map_err(|e| anyhow!("decode SPKI as P-256 verifying key: {e}"))?;
-    let sig = Signature::from_slice(sig)
-        .map_err(|_| anyhow!("X-Agent-Auth signature wrong length / out-of-range"))?;
-    vk.verify(payload, &sig)
-        .map_err(|_| anyhow!("X-Agent-Auth signature did not verify"))?;
-    Ok(())
-}
-
-/// Pull the SEC1-uncompressed P-256 public key (65 bytes, 0x04 ‖ X ‖ Y)
-/// out of a leaf cert's SubjectPublicKeyInfo.
-fn extract_spki_uncompressed_p256(cert_der: &[u8]) -> Result<Vec<u8>> {
-    use x509_parser::prelude::FromDer;
-    let (_, cert) = x509_parser::certificate::X509Certificate::from_der(cert_der)
-        .map_err(|e| anyhow!("parse cert: {e}"))?;
-    let spki = &cert.tbs_certificate.subject_pki;
-    let algo_oid = &spki.algorithm.algorithm;
-    // id-ecPublicKey
-    if algo_oid.to_string() != "1.2.840.10045.2.1" {
-        bail!(
-            "cert SPKI algorithm is {:?}, expected id-ecPublicKey",
-            algo_oid.to_string()
-        );
-    }
-    // Curve OID (P-256 = 1.2.840.10045.3.1.7) is in algorithm.parameters
-    // as a DER OID. x509-parser hands us the content bytes only (no
-    // tag/length wrapper), so we compare the 8 OID content bytes
-    // directly.
-    let raw_params = spki
-        .algorithm
-        .parameters
-        .as_ref()
-        .ok_or_else(|| anyhow!("missing EC named-curve parameter"))?
-        .as_bytes();
-    // P-256 named-curve OID content: 2A 86 48 CE 3D 03 01 07
-    if raw_params != [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] {
-        bail!("cert SPKI is not named-curve P-256 (params={raw_params:02x?})");
-    }
-    let key = spki.subject_public_key.data.as_ref();
-    if key.len() != 65 || key[0] != 0x04 {
-        bail!(
-            "cert SPKI is not 65-byte SEC1-uncompressed P-256 (got {} bytes, prefix 0x{:02x})",
-            key.len(),
-            key.first().copied().unwrap_or(0)
-        );
-    }
-    Ok(key.to_vec())
 }
 
 fn random_serial() -> SerialNumber {
@@ -505,81 +551,81 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_window() {
-        let now = 1_700_000_000u64;
-        assert!(check_ws_auth_timestamp(now, now).is_ok());
-        assert!(check_ws_auth_timestamp(now, now + WS_AUTH_SKEW_SECS).is_ok());
-        assert!(check_ws_auth_timestamp(now, now - WS_AUTH_SKEW_SECS).is_ok());
-        assert!(check_ws_auth_timestamp(now, now + WS_AUTH_SKEW_SECS + 1).is_err());
-        assert!(check_ws_auth_timestamp(now, now.saturating_sub(WS_AUTH_SKEW_SECS + 1)).is_err());
-    }
-
-    #[test]
-    fn parse_ws_auth_header_round_trip() {
-        let mut nonce = [0u8; WS_AUTH_NONCE_LEN];
-        nonce[0] = 0xAB;
-        let nonce_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
-        let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 64]);
-        let header = format!("1700000000.{nonce_b64}.{sig_b64}");
-        let (ts, n, s) = parse_ws_auth_header(&header).unwrap();
-        assert_eq!(ts, 1_700_000_000);
-        assert_eq!(n, nonce.to_vec());
-        assert_eq!(s.len(), 64);
-    }
-
-    #[test]
-    fn parse_ws_auth_header_rejects_malformed() {
-        assert!(parse_ws_auth_header("").is_err());
-        assert!(parse_ws_auth_header("abc.def").is_err());
-        assert!(parse_ws_auth_header("notanumber.nonce.sig").is_err());
-        // Too many dots.
-        let nonce =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; WS_AUTH_NONCE_LEN]);
-        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 64]);
-        assert!(parse_ws_auth_header(&format!("1.{nonce}.{sig}.extra")).is_err());
-    }
-
-    #[test]
-    fn verify_p256_signature_round_trip() {
-        // End-to-end: issue a leaf, sign with the *leaf* private key
-        // using ring (mirrors what the agent's WS-auth signer does in
-        // production), then verify against the cert's pubkey using
-        // the hub-side p256 verifier. This catches any drift between
-        // the two crypto backends (ring on the agent, p256 on the hub).
-        use ring::rand::SystemRandom;
-        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair};
-
-        let dir = temp_dir("verify");
-        let _ = init_ca(&dir, 365).unwrap();
-        let ca = load_ca_signer(&dir).unwrap();
+    fn pki_is_ml_dsa_87() {
+        let dir = temp_dir("mldsa");
+        let ca = init_ca(&dir, 365).unwrap();
+        ensure_ml_dsa_87(ca.cert_der.as_ref(), "CA").unwrap();
         let issued = issue_machine_cert(&ca, "alpha", 30).unwrap();
-        let chain = super::super::load_pem_cert_chain(issued.cert_pem.as_bytes()).unwrap();
-        let leaf_der = chain[0].as_ref();
+        let leaf = super::super::load_pem_cert_chain(issued.cert_pem.as_bytes()).unwrap();
+        ensure_ml_dsa_87(leaf[0].as_ref(), "leaf").unwrap();
+        // rustls must be able to load the issued private key (it's
+        // what the agent presents on the hub link).
+        let key = super::super::load_pem_private_key(issued.key_pem.as_bytes()).unwrap();
+        rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap();
+    }
 
-        // Decode the rcgen-produced PKCS#8 key into a ring signer.
-        let key_der = super::super::load_pem_private_key(issued.key_pem.as_bytes()).unwrap();
-        let key_bytes = match &key_der {
-            rustls_pki_types::PrivateKeyDer::Pkcs8(k) => k.secret_pkcs8_der(),
-            _ => panic!("rcgen-issued key should be PKCS#8"),
-        };
-        let rng = SystemRandom::new();
-        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, key_bytes, &rng)
-            .expect("load ring keypair");
+    #[test]
+    fn hub_cert_has_fixed_name_and_server_auth() {
+        use x509_parser::extensions::GeneralName;
+        use x509_parser::prelude::FromDer;
 
-        let payload = super::super::ws_auth_payload(
-            "hub.example.com",
-            1_700_000_000,
-            b"nonce-xxxx-yyyy-zzzz",
-        );
-        let sig = kp.sign(&rng, &payload).expect("sign");
+        let dir = temp_dir("hubcert");
+        let ca = init_ca(&dir, 365).unwrap();
+        let hub = issue_hub_cert(&ca, &["term.example.com".into()], 30).unwrap();
+        assert_eq!(hub.dns_names, vec![HUB_TLS_NAME, "term.example.com"]);
+        let chain = super::super::load_pem_cert_chain(hub.cert_pem.as_bytes()).unwrap();
+        ensure_ml_dsa_87(chain[0].as_ref(), "hub cert").unwrap();
+        let (_, cert) =
+            x509_parser::certificate::X509Certificate::from_der(chain[0].as_ref()).unwrap();
+        let sans: Vec<String> = cert
+            .subject_alternative_name()
+            .unwrap()
+            .unwrap()
+            .value
+            .general_names
+            .iter()
+            .filter_map(|n| match n {
+                GeneralName::DNSName(d) => Some(d.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sans, vec![HUB_TLS_NAME, "term.example.com"]);
+        let eku = cert.extended_key_usage().unwrap().unwrap().value;
+        assert!(eku.server_auth && !eku.client_auth);
+        // Bad DNS names are rejected rather than silently dropped.
+        assert!(issue_hub_cert(&ca, &["bad\u{e9}name".into()], 30).is_err());
+    }
 
-        // Happy path verifies.
-        verify_p256_signature(leaf_der, &payload, sig.as_ref()).unwrap();
-        // Tampered payload fails.
-        let mut tampered = payload.clone();
-        tampered[0] ^= 0x01;
-        assert!(verify_p256_signature(leaf_der, &tampered, sig.as_ref()).is_err());
-        // Wrong-length sig fails.
-        assert!(verify_p256_signature(leaf_der, &payload, &sig.as_ref()[..63]).is_err());
+    #[test]
+    fn legacy_ecdsa_ca_is_refused() {
+        let dir = temp_dir("legacy");
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let cert = params.self_signed(&key).unwrap();
+        fs::write(agent_ca_cert_path(&dir), cert.pem()).unwrap();
+        fs::write(agent_ca_key_path(&dir), key.serialize_pem()).unwrap();
+
+        let err = load_ca_cert(&dir).unwrap_err();
+        assert!(format!("{err:#}").contains("init-ca --rotate"), "{err:#}");
+        let err = load_ca_signer(&dir).unwrap_err();
+        assert!(format!("{err:#}").contains("init-ca --rotate"), "{err:#}");
+    }
+
+    #[test]
+    fn rotate_moves_old_material_aside() {
+        let dir = temp_dir("rotate");
+        let old = init_ca(&dir, 365).unwrap();
+        fs::write(crate::issued_certs::issued_certs_path(&dir), "{}").unwrap();
+        fs::write(hub_agent_cert_path(&dir), "old").unwrap();
+
+        let (new, backups) = rotate_ca(&dir, 365).unwrap();
+        assert_ne!(old.cert_der, new.cert_der);
+        // CA cert + key + issued-certs + hub cert (no hub key existed).
+        assert_eq!(backups.len(), 4, "{backups:?}");
+        assert!(backups.iter().all(|b| b.exists()));
+        assert!(!crate::issued_certs::issued_certs_path(&dir).exists());
+        assert!(!hub_agent_cert_path(&dir).exists());
+        assert_eq!(load_ca_cert(&dir).unwrap(), new.cert_der);
     }
 }

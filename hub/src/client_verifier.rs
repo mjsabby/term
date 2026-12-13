@@ -19,8 +19,9 @@
 //!
 //! `verify_tls{12,13}_signature` + `root_hint_subjects` +
 //! `supported_verify_schemes` delegate to the wrapped
-//! `WebPkiClientVerifier` so we get exactly the same crypto / hint
-//! behaviour as the stock implementation.
+//! `WebPkiClientVerifier`, built with the agent-link provider
+//! ([`term_common::agent_tls::provider`]) so chains and
+//! CertificateVerify signatures are accepted only as ML-DSA-87.
 
 use std::sync::{Arc, RwLock};
 
@@ -70,7 +71,7 @@ impl AgentClientVerifier {
             .expect("agent CA failed to add to RootCertStore");
         let inner = WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            term_common::agent_tls::provider(),
         )
         .build()?;
         Ok(Arc::new(Self {
@@ -193,9 +194,9 @@ mod tests {
 
     /// End-to-end: issue a cert, register it in IssuedCertStore, then
     /// verify the cert passes. Revoke + re-verify and it should be
-    /// rejected. The full TLS handshake isn't run here (that's covered
-    /// by the loopback test in agent_link); this exercises the
-    /// verifier's application-layer logic in isolation.
+    /// rejected. Full handshakes are covered in `agent_tls::tests`;
+    /// this exercises the verifier's application-layer logic in
+    /// isolation.
     #[test]
     fn fingerprint_allowlist_gates_verification() {
         let dir = temp_dir("gate");

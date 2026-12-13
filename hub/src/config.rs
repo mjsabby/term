@@ -8,18 +8,35 @@ use serde::Deserialize;
 #[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TlsMode {
-    /// Terminate TLS in the hub via Let's Encrypt (TLS-ALPN-01).
-    /// Same ACME-managed cert is reused for the agent listener.
+    /// Terminate browser TLS in the hub with a certificate from Let's
+    /// Encrypt (built-in ACME client, P-384 keys, TLS-ALPN-01).
     #[default]
     Acme,
-    /// Use cert + key from disk paths. Both browser and agent listeners
-    /// share the loaded cert. Periodically re-read so an external ACME
-    /// bot (lego / certbot / acme.sh) can renew without restarting the
-    /// hub.
+    /// Load the browser cert + key from disk paths, periodically
+    /// re-read so an external ACME bot (lego / certbot / acme.sh) can
+    /// renew without restarting the hub.
     Files,
-    /// Serve plain HTTP (and plain TCP for agents). ONLY for local
+    /// Serve plain HTTP and no raw agent listener. ONLY for local
     /// development or behind a reverse proxy that terminates TLS.
     Off,
+}
+
+/// Post-quantum key-exchange policy for the browser-facing TLS
+/// listener (`tls = "acme"` / `"files"`). Either way the listener is
+/// TLS 1.3-only and prefers hybrid ML-KEM groups. (The agent link is
+/// always PQ-only; see `term_common::agent_tls`.)
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsPq {
+    /// Only hybrid ML-KEM key exchange (X25519MLKEM768,
+    /// SecP256r1MLKEM768, SecP384r1MLKEM1024). Browsers without it are
+    /// refused. Let's Encrypt TLS-ALPN-01 validation handshakes are
+    /// exempt (they carry no user data).
+    #[default]
+    Require,
+    /// Hybrid ML-KEM when the browser supports it, classical
+    /// X25519 / P-384 / P-256 otherwise.
+    Prefer,
 }
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +59,14 @@ pub struct HubConfig {
     /// Use Let's Encrypt production directory. Default false (staging).
     #[serde(default)]
     pub acme_production: bool,
+    /// Custom ACME directory URL (e.g. a private step-ca, or Pebble for
+    /// testing). Overrides `acme_production`.
+    #[serde(default)]
+    pub acme_directory: Option<String>,
+    /// PEM CA(s) trusted for the ACME server's HTTPS API, instead of the
+    /// public web roots. Only needed with a private `acme_directory`.
+    #[serde(default)]
+    pub acme_ca_path: Option<PathBuf>,
     /// PEM cert chain (leaf first, intermediates after). Required when
     /// `tls = "files"`.
     #[serde(default)]
@@ -50,10 +75,15 @@ pub struct HubConfig {
     /// `tls = "files"`.
     #[serde(default)]
     pub key_path: Option<PathBuf>,
-    /// Seconds between re-reads of cert_path/key_path. Default 3600
-    /// (1 hour). Match this to your ACME bot's cron cadence.
+    /// Seconds between re-reads of cert_path/key_path (and of the
+    /// hub's agent-link cert). Default 3600 (1 hour). Match this to
+    /// your ACME bot's cron cadence.
     #[serde(default)]
     pub tls_reload_interval_secs: Option<u64>,
+    /// Browser-listener post-quantum key-exchange policy. Default
+    /// `require`.
+    #[serde(default)]
+    pub tls_pq: TlsPq,
 
     /// Where credentials.json, secret.key, and the ACME cache live.
     #[serde(default = "default_data_dir")]
@@ -61,8 +91,9 @@ pub struct HubConfig {
     /// Browser-facing bind. Default `[::]:443` (acme) / `[::]:8080` (off).
     #[serde(default)]
     pub bind: Option<String>,
-    /// Agent-facing bind. Default `[::]:7700`. TLS (same cert) when
-    /// `tls = "acme"`, plain TCP when `tls = "off"`.
+    /// Agent-facing bind. Default `[::]:7700`. Post-quantum mTLS with
+    /// the hub's agent-link cert (`hub-admin issue-hub-cert`); only
+    /// spawned when `tls = "acme"` / `"files"`.
     #[serde(default = "default_agent_bind")]
     pub agent_bind: String,
 
@@ -90,9 +121,9 @@ pub struct HubConfig {
     pub no_auth: Option<NoAuthConfig>,
 
     /// Machines the hub knows about. Each entry produces a row in
-    /// the UI. Agents identify themselves by their TLS client cert
-    /// (raw transport) or by `X-Agent-Cert` + `X-Agent-Auth`
-    /// upgrade headers (WSS-perimeter transport); the cert's SAN URN
+    /// the UI. Agents identify themselves by their TLS client cert on
+    /// the hub link (raw `agent_bind`, or the TLS session inside
+    /// `/agent/connect`); the cert's SAN URN
     /// (`urn:term-agent:<machine_id>`) is matched against this `id`.
     /// hub.toml carries no secret material — see
     /// `hub-admin init-ca` + `hub-admin issue-cert`.
@@ -201,9 +232,12 @@ mod tests {
             tls: TlsMode::Off,
             acme_email: None,
             acme_production: false,
+            acme_directory: None,
+            acme_ca_path: None,
             cert_path: None,
             key_path: None,
             tls_reload_interval_secs: None,
+            tls_pq: TlsPq::Require,
             data_dir: PathBuf::from("/tmp"),
             bind: None,
             agent_bind: default_agent_bind(),

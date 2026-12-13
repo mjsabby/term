@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue a per-machine mTLS cert via `hub-admin issue-cert` and print
+# Issue a per-machine ML-DSA-87 mTLS cert via `hub-admin issue-cert` and print
 # both the agent.toml snippet and the install-agent.sh command for the
 # operator to copy. As of Phase 4.6 hub.toml carries only id + label
 # per machine — no secret material — so this script no longer mutates
@@ -21,7 +21,7 @@ Optional:
   --hub HOST:PORT           hint embedded in the printed snippet
                             (default: <domain>:<agent_bind_port> from hub.toml)
   --days N                  leaf cert validity (default 365)
-  --out-dir DIR             where to drop <id>.crt + <id>.key
+  --out-dir DIR             where to drop <id>.crt + <id>.key + agent-ca.crt
                             (default: \$PWD)
   --reload                  systemctl restart term-hub.service after appending
   --print-only              don't touch hub.toml; just issue + print
@@ -88,7 +88,9 @@ hub-admin issue-cert --id "$ID" --label "$LABEL" --days "$DAYS" --out-dir "$OUT_
 
 CERT_PATH="$OUT_DIR/$ID.crt"
 KEY_PATH="$OUT_DIR/$ID.key"
-[[ -f "$CERT_PATH" && -f "$KEY_PATH" ]] || die "hub-admin issue-cert didn't produce $CERT_PATH + $KEY_PATH"
+CA_PATH="$OUT_DIR/agent-ca.crt"
+[[ -f "$CERT_PATH" && -f "$KEY_PATH" && -f "$CA_PATH" ]] \
+  || die "hub-admin issue-cert didn't produce $CERT_PATH + $KEY_PATH + $CA_PATH"
 
 # --- append to hub.toml (id + label only — no secret material)
 BLOCK=$(cat <<EOF
@@ -113,18 +115,20 @@ fi
 # --- stdout: actionable instructions for the operator
 cat <<EOF
 # machine '$ID' added.
-# Copy the cert + key to the agent host (e.g. via scp), then on the agent host run:
+# Copy $ID.crt, $ID.key and agent-ca.crt to the agent host (e.g. via scp),
+# then on the agent host run:
 
 sudo scripts/install-agent.sh \\
     --hub "${HUB:-HUB_HOST:7700}" \\
     --cert "$ID.crt" \\
-    --key "$ID.key"
+    --key "$ID.key" \\
+    --ca agent-ca.crt
 
 # Or, if you prefer agent.toml directly (/etc/term-agent/agent.toml):
 
 hub        = "${HUB:-HUB_HOST:7700}"
 cert_path  = "/etc/term-agent/agent.crt"
 key_path   = "/etc/term-agent/agent.key"
-tls        = "on"
+ca_path    = "/etc/term-agent/agent-ca.crt"
 shell      = "/bin/bash"
 EOF

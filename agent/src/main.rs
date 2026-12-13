@@ -1,9 +1,10 @@
 //! term-agent (push mode)
 //!
-//! Dials the hub on `hub` (host:port), authenticates via client cert
-//! during the TLS handshake (raw transport) or via `X-Agent-Cert` +
-//! `X-Agent-Auth` upgrade headers (WSS-perimeter transport), then
-//! runs the multiplex demuxer. Each `Open` frame on a new stream
+//! Dials the hub on `hub` (raw `host:port`, or a `ws[s]://` URL through
+//! an HTTP perimeter) and authenticates with its ML-DSA-87 client cert
+//! in a post-quantum mTLS handshake (`term_common::agent_tls`) — over
+//! TCP directly, or inside the WebSocket — then runs the multiplex
+//! demuxer. Each `Open` frame on a new stream
 //! attaches to (or spawns) a [`session::Session`] whose stdout flows
 //! back as `Data` frames on the same stream. Reconnects with
 //! exponential backoff on any failure.
@@ -22,6 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use rustls::pki_types::ServerName;
 use serde::Deserialize;
+use term_common::agent_tls::{self, HUB_TLS_NAME};
 use term_common::frame::{
     Body, CONTROLLER_STATUS_NONE, CONTROLLER_STATUS_OTHER, CONTROLLER_STATUS_SELF, Frame,
     FrameType, HELLO_VERSION, HelloPayload, MAX_DATA_LEN, MAX_PASTE_TOTAL_BYTES,
@@ -50,18 +52,21 @@ struct AgentConfig {
     cert_path: PathBuf,
     /// Path to the agent's PEM private key (PKCS#8 from rcgen, 0600).
     key_path: PathBuf,
-    /// Optional path to a PEM file containing the CA(s) that signed
-    /// the HUB's server cert. Use for `tls = "files"` deployments
-    /// with a self-signed or private-CA-signed hub cert. Default:
-    /// trust webpki-roots (correct for ACME / Let's Encrypt
-    /// deployments).
+    /// Path to the hub's agent CA cert (`agent-ca.crt`, written next to
+    /// the cert by `hub-admin issue-cert`, or `hub-admin show-ca`). The
+    /// only trust anchor for the hub's agent-link identity.
+    ca_path: PathBuf,
+    /// `wss://` hubs only: PEM CA(s) for the *outer* HTTPS cert of the
+    /// URL being dialed (a perimeter or the hub's browser listener).
+    /// Default: webpki-roots. Not used for raw `host:port` hubs.
     #[serde(default)]
     hub_ca_path: Option<PathBuf>,
-    /// "on" (default). The cert-based auth scheme requires TLS;
-    /// "off" is accepted but produces a warning at startup.
+    /// "on" (default). The hub link is always TLS; "off" is ignored
+    /// with a warning.
     #[serde(default = "default_tls")]
     tls: String,
-    /// SNI / cert-verification target. Defaults to the host part of `hub`.
+    /// `wss://` hubs only: SNI / cert-verification target for the
+    /// outer HTTPS connection. Defaults to the URL host.
     #[serde(default)]
     server_name: Option<String>,
     /// Shell program spawned in a fresh PTY by the in-agent session
@@ -226,8 +231,10 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    // Crypto provider for rustls (no default with default-features=off).
-    ring_crypto_provider()
+    // Process-default rustls provider (no default with
+    // default-features=off). Every config below names its provider
+    // explicitly; this only covers incidental users.
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| anyhow!("install rustls crypto provider"))?;
 
@@ -246,56 +253,46 @@ async fn main() -> Result<()> {
         .or_else(|| std::env::var("SHELL").ok())
         .unwrap_or_else(default_shell);
 
+    let is_ws = is_ws_url(&cfg.hub);
+    // Outer-TLS name for a `wss://host[:port]/path` hub: the URL host.
+    // (The hub link itself is always verified as HUB_TLS_NAME.)
     let server_name = cfg.server_name.clone().unwrap_or_else(|| {
-        // For a `wss://host[:port]/path` hub the SNI / cert name is the
-        // URL host; for a raw `host:port` hub it's the part before the
-        // colon.
-        if cfg.hub.starts_with("ws://") || cfg.hub.starts_with("wss://") {
-            url::Url::parse(&cfg.hub)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_string))
-                .unwrap_or_default()
-        } else {
-            cfg.hub.split(':').next().unwrap_or("").to_string()
-        }
+        url::Url::parse(&cfg.hub)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_default()
     });
+    if !is_ws && (cfg.server_name.is_some() || cfg.hub_ca_path.is_some()) {
+        warn!(
+            "server_name / hub_ca_path only apply to wss:// hubs; the raw hub link pins \
+             ca_path and verifies the hub as {HUB_TLS_NAME}"
+        );
+    }
 
-    let tls_on = match cfg.tls.as_str() {
-        "on" | "true" => true,
+    match cfg.tls.as_str() {
+        "on" | "true" => {}
         "off" | "false" => {
-            warn!(
-                "tls = \"off\" is ignored on the agent side — the cert-based auth scheme \
-                 requires TLS to the hub (or wss:// to a TLS-terminating perimeter)"
-            );
-            false
+            warn!("tls = \"off\" is ignored — the hub link is always post-quantum mTLS")
         }
-        other => bail!("invalid tls = {other:?}; use \"on\" or \"off\""),
-    };
+        other => bail!("invalid tls = {other:?}; use \"on\""),
+    }
 
-    // Load the agent's cert + key. The hub names us via the cert's
-    // SAN URN, so we don't need to parse the cert ourselves; we just
-    // hand it to rustls for the TLS handshake and to ring for the
-    // WS-perimeter signature.
-    let (cert_chain, key_der) =
-        term_common::agent_pki::load_cert_files(&cfg.cert_path, &cfg.key_path).with_context(
-            || {
-                format!(
-                    "load agent cert {:?} + key {:?}",
-                    cfg.cert_path, cfg.key_path
-                )
-            },
-        )?;
-    let key_pkcs8 = match &key_der {
-        rustls::pki_types::PrivateKeyDer::Pkcs8(k) => k.secret_pkcs8_der().to_vec(),
-        _ => bail!(
-            "agent key {:?} is not PKCS#8 — re-issue with `hub-admin issue-cert`",
-            cfg.key_path
-        ),
-    };
+    // Load the agent's cert + key (handed to rustls as-is; the hub
+    // names us via the cert's SAN URN).
+    let (cert_chain, key) = term_common::agent_pki::load_cert_files(&cfg.cert_path, &cfg.key_path)
+        .with_context(|| {
+            format!(
+                "load agent cert {:?} + key {:?}",
+                cfg.cert_path, cfg.key_path
+            )
+        })?;
+    // Fail fast on unusable CA material / a pre-PQ (ECDSA) cert rather
+    // than in a reconnect loop.
+    build_link_connector_from(&cfg.ca_path, &cert_chain, &key)
+        .context("agent cert/key + ca_path are not usable for the post-quantum hub link")?;
 
     let resolved = Arc::new(ResolvedConfig {
         hub: cfg.hub,
-        tls_on,
         server_name,
         shell,
         limits: cfg.limits.resolve(),
@@ -304,16 +301,16 @@ async fn main() -> Result<()> {
         tunnel_auth_scheme: cfg.tunnel_auth_scheme,
         tunnel_token_cache: std::sync::Mutex::new(None),
         cert_chain,
-        key_pkcs8,
+        key,
+        ca_path: cfg.ca_path,
         hub_ca_path: cfg.hub_ca_path,
     });
 
     info!(
-        "term-agent: hub={} tls={} server_name={} shell={} cert={} \
+        "term-agent: hub={} transport={} shell={} cert={} \
          scrollback_cap={} idle_ttl={:?} max_pastes={} max_groups={} max_sessions={}",
         resolved.hub,
-        if resolved.tls_on { "on" } else { "off" },
-        resolved.server_name,
+        if is_ws { "mTLS-in-websocket" } else { "mTLS" },
         resolved.shell,
         cfg.cert_path.display(),
         resolved.limits.scrollback_cap_bytes,
@@ -349,10 +346,8 @@ async fn main() -> Result<()> {
         });
     }
 
-    // The raw and wss paths both build their TLS connector lazily —
-    // they need to read `hub_ca_path` (which we want re-read on each
-    // reconnect so the operator can rotate the hub CA without a
-    // restart) and they pass in the client cert + key.
+    // TLS connectors are rebuilt on every reconnect so a replaced
+    // `ca_path` / `hub_ca_path` is picked up without a restart.
     let mut backoff = RECONNECT_INITIAL;
     loop {
         let started = std::time::Instant::now();
@@ -376,7 +371,10 @@ async fn main() -> Result<()> {
                 backoff = (backoff * 2).min(RECONNECT_MAX);
             }
             Err(e) => {
-                warn!(error = %e, "connection failed; backoff {:?}", backoff);
+                warn!(
+                    error = format!("{e:#}"),
+                    "connection failed; backoff {:?}", backoff
+                );
                 sleep(backoff).await;
                 backoff = (backoff * 2).min(RECONNECT_MAX);
             }
@@ -386,7 +384,7 @@ async fn main() -> Result<()> {
 
 pub(crate) struct ResolvedConfig {
     pub hub: String,
-    pub tls_on: bool,
+    /// Outer-TLS server name for `wss://` hubs.
     pub server_name: String,
     pub shell: String,
     pub limits: Limits,
@@ -397,54 +395,91 @@ pub(crate) struct ResolvedConfig {
     /// WS dial path only re-reads `tunnel_token_file` when the token is
     /// near expiry rather than on every reconnect.
     pub tunnel_token_cache: std::sync::Mutex<Option<wsdial::CachedToken>>,
-    /// Agent client cert chain (leaf first) loaded from `cert_path`.
-    /// Presented during the raw mTLS handshake and base64-encoded into
-    /// the `X-Agent-Cert` header on the WSS-perimeter path.
+    /// Agent client cert chain (leaf first) loaded from `cert_path`,
+    /// presented in the hub-link mTLS handshake.
     pub cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
-    /// PKCS#8 private key bytes for the leaf cert. Held in PKCS#8
-    /// form because ring's `EcdsaKeyPair::from_pkcs8` requires it.
-    pub key_pkcs8: Vec<u8>,
-    /// Optional PEM file of CA(s) that signed the hub's server cert.
-    /// Default: trust webpki-roots.
+    /// Private key for the leaf cert (ML-DSA-87, PKCS#8).
+    pub key: rustls::pki_types::PrivateKeyDer<'static>,
+    /// Agent CA cert: sole trust anchor for the hub-link identity.
+    pub ca_path: PathBuf,
+    /// `wss://` only: CA(s) for the outer HTTPS cert. Default:
+    /// webpki-roots.
     pub hub_ca_path: Option<PathBuf>,
 }
 
-/// Build the rustls ClientConfig for dialing the hub: trusts either
-/// webpki-roots (default, for ACME deployments) or the explicit
-/// `hub_ca_path` (for tls=files / self-signed deployments), and
-/// presents the agent's mTLS client cert. Called fresh on every
-/// reconnect so a rotated `hub_ca_path` is picked up without
-/// restarting the agent.
-fn build_tls_connector(cfg: &ResolvedConfig) -> Result<tokio_rustls::TlsConnector> {
+pub(crate) fn is_ws_url(hub: &str) -> bool {
+    hub.starts_with("ws://") || hub.starts_with("wss://")
+}
+
+fn load_roots(path: &Path, what: &str) -> Result<rustls::RootCertStore> {
+    let pem = std::fs::read(path).with_context(|| format!("read {what} {}", path.display()))?;
+    let certs = term_common::agent_pki::load_pem_cert_chain(&pem)
+        .with_context(|| format!("parse {what} {}", path.display()))?;
     let mut roots = rustls::RootCertStore::empty();
-    if let Some(path) = &cfg.hub_ca_path {
-        let pem =
-            std::fs::read(path).with_context(|| format!("read hub_ca_path {}", path.display()))?;
-        let added = term_common::agent_pki::load_pem_cert_chain(&pem)
-            .with_context(|| format!("parse hub_ca_path {}", path.display()))?;
-        for c in added {
-            roots
-                .add(c)
-                .with_context(|| format!("install root from {}", path.display()))?;
-        }
-    } else {
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for c in certs {
+        roots
+            .add(c)
+            .with_context(|| format!("install root from {}", path.display()))?;
     }
-    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
-        .with_safe_default_protocol_versions()
-        .context("select safe TLS protocol versions")?
+    Ok(roots)
+}
+
+/// Connector for the hub link itself: post-quantum-only policy
+/// (`term_common::agent_tls`), the agent CA as the only trust anchor,
+/// and the agent's client cert. Dial with [`HUB_TLS_NAME`].
+pub(crate) fn build_link_connector(cfg: &ResolvedConfig) -> Result<tokio_rustls::TlsConnector> {
+    build_link_connector_from(&cfg.ca_path, &cfg.cert_chain, &cfg.key)
+}
+
+fn build_link_connector_from(
+    ca_path: &Path,
+    cert_chain: &[rustls::pki_types::CertificateDer<'static>],
+    key: &rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<tokio_rustls::TlsConnector> {
+    let roots = load_roots(ca_path, "ca_path")?;
+    let signer =
+        rustls::crypto::aws_lc_rs::sign::any_supported_type(key).context("load agent key")?;
+    if signer
+        .choose_scheme(&[rustls::SignatureScheme::ML_DSA_87])
+        .is_none()
+    {
+        bail!(
+            "agent key is not ML-DSA-87 (a pre-post-quantum cert?) — re-issue it with \
+             `hub-admin issue-cert`"
+        );
+    }
+    let mut client_cfg = rustls::ClientConfig::builder_with_provider(agent_tls::provider())
+        .with_protocol_versions(agent_tls::PROTOCOL_VERSIONS)
+        .context("hub-link TLS protocol versions")?
         .with_root_certificates(roots)
-        .with_client_auth_cert(
-            cfg.cert_chain.clone(),
-            rustls::pki_types::PrivateKeyDer::Pkcs8(cfg.key_pkcs8.clone().into()),
-        )
-        .context("install agent client cert")?;
+        .with_client_auth_cert(cert_chain.to_vec(), key.clone_key())
+        .context("install agent client cert (must be ML-DSA-87 — re-issue with hub-admin)")?;
+    // The hub never resumes agent-link sessions; don't keep tickets.
+    client_cfg.resumption = rustls::client::Resumption::disabled();
     Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
 }
 
-#[allow(deprecated)]
-fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+/// Connector for the *outer* HTTPS hop of a `wss://` hub (perimeter or
+/// the hub's browser listener). No client cert — authentication happens
+/// in the inner hub-link TLS. Offers hybrid ML-KEM first but falls back
+/// to classical key exchange, since the perimeter isn't ours (Microsoft
+/// Dev Tunnels only negotiates X25519); confidentiality of the hub link
+/// rests on the inner post-quantum session either way.
+pub(crate) fn build_outer_connector(cfg: &ResolvedConfig) -> Result<tokio_rustls::TlsConnector> {
+    let roots = match &cfg.hub_ca_path {
+        Some(path) => load_roots(path, "hub_ca_path")?,
+        None => rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        },
+    };
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("select safe TLS protocol versions")?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
 }
 
 /// Default path for `agent.toml` when `TERM_AGENT_CONFIG` isn't set.
@@ -484,35 +519,50 @@ fn default_shell() -> String {
 }
 
 async fn run_once(cfg: Arc<ResolvedConfig>, sessions: Arc<session::SessionManager>) -> Result<()> {
-    let tls = build_tls_connector(&cfg)?;
     // WebSocket transport (through an HTTP/WS perimeter such as a Dev
-    // Tunnel) when `hub` is a ws[s] URL; raw TCP/TLS to `host:port`
-    // otherwise.
-    if cfg.hub.starts_with("ws://") || cfg.hub.starts_with("wss://") {
-        return wsdial::run_ws(cfg, tls, sessions).await;
+    // Tunnel) when `hub` is a ws[s] URL; raw TCP to `host:port`
+    // otherwise. Either way the hub link is the same mTLS session.
+    if is_ws_url(&cfg.hub) {
+        return wsdial::run_ws(cfg, sessions).await;
     }
 
+    let link = build_link_connector(&cfg)?;
     debug!("dialing {}", cfg.hub);
     let tcp = TcpStream::connect(&cfg.hub)
         .await
         .with_context(|| format!("dial {}", cfg.hub))?;
     tcp.set_nodelay(true).ok();
-
-    if cfg.tls_on {
-        let sn = ServerName::try_from(cfg.server_name.clone())
-            .context("server_name must be a valid DNS name")?;
-        let tls_stream = tls.connect(sn, tcp).await.context("tls handshake")?;
-        let (r, w) = tokio::io::split(tls_stream);
-        run_session(sessions, ByteStreamRecv(r), ByteStreamSend(w)).await
-    } else {
-        let (r, w) = tcp.into_split();
-        run_session(sessions, ByteStreamRecv(r), ByteStreamSend(w)).await
-    }
+    let tls = connect_link(&link, tcp).await?;
+    let (r, w) = tokio::io::split(tls);
+    run_session(sessions, ByteStreamRecv(r), ByteStreamSend(w)).await
 }
 
-/// Run the agent mux over any frame transport (raw byte stream or
-/// WebSocket). `reader`/`writer` come from whichever transport
-/// [`run_once`] / [`wsdial::run_ws`] selected.
+/// Run the hub-link mTLS handshake over `io` (TCP, or the WebSocket
+/// byte stream), bounded by `agent_tls::HANDSHAKE_TIMEOUT`.
+pub(crate) async fn connect_link<IO>(
+    link: &tokio_rustls::TlsConnector,
+    io: IO,
+) -> Result<tokio_rustls::client::TlsStream<IO>>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let sn = ServerName::try_from(HUB_TLS_NAME).context("HUB_TLS_NAME")?;
+    let tls = timeout(agent_tls::HANDSHAKE_TIMEOUT, link.connect(sn, io))
+        .await
+        .map_err(|_| anyhow!("hub-link tls handshake timeout"))?
+        .context("hub-link tls handshake")?;
+    let (_, sess) = tls.get_ref();
+    info!(
+        kx = ?sess.negotiated_key_exchange_group().map(|g| g.name()),
+        suite = ?sess.negotiated_cipher_suite().map(|s| s.suite()),
+        "hub link established"
+    );
+    Ok(tls)
+}
+
+/// Run the agent mux over the hub-link byte stream. `reader`/`writer`
+/// come from whichever transport [`run_once`] / [`wsdial::run_ws`]
+/// selected.
 pub(crate) async fn run_session<FR, FW>(
     sessions: Arc<session::SessionManager>,
     mut reader: FR,

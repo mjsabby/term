@@ -1,10 +1,12 @@
 //! term-hub
 //!
 //! HTTPS frontend + WebAuthn-gated WS proxy that fans tabs out to
-//! agents over their persistent reverse-tunnel connections. TLS certs
-//! via Let's Encrypt (TLS-ALPN-01) using rustls-acme; the same cert
-//! resolver is shared with the agent listener so renewals propagate
-//! to both endpoints.
+//! agents over their persistent reverse-tunnel connections. Browser
+//! TLS certs via Let's Encrypt (built-in ACME client: P-384 keys,
+//! TLS-ALPN-01 — see [`acme`]) or from disk; the browser listener is TLS 1.3 with hybrid ML-KEM key
+//! exchange. Agents connect over a separate post-quantum mTLS link
+//! (ML-DSA-87 certs from the private agent CA, SecP384r1MLKEM1024) —
+//! see [`agent_tls`].
 //!
 //! Optionally serves a SECOND browser-facing listener (`[no_auth]` in
 //! `hub.toml`) that runs without WebAuthn — intended to live behind an
@@ -14,7 +16,9 @@
 //! but route requests through different `Router`s carrying different
 //! `ListenerMode` extensions.
 
+mod acme;
 mod agent_link;
+mod agent_tls;
 mod agent_ws;
 mod api_routes;
 mod auth;
@@ -30,14 +34,12 @@ mod tls_files;
 mod webauthn_routes;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
-use rustls_acme::{AcmeConfig, caches::DirCache};
-use tokio_stream::StreamExt;
 use tower_http::trace::TraceLayer;
 use tracing::{error, info, warn};
 
@@ -53,7 +55,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,rustls_acme=info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
 
@@ -65,8 +67,6 @@ async fn main() -> Result<()> {
     let secret = creds::load_or_create_secret(&cfg.data_dir).context("load/create secret.key")?;
 
     // Default rustls crypto provider (rustls 0.23+ requires installation).
-    let _ = rustls_acme::futures_rustls::rustls::crypto::aws_lc_rs::default_provider()
-        .install_default();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // Sanity-check the origin URL while we're here — it must be a valid
@@ -98,26 +98,29 @@ async fn main() -> Result<()> {
     }
 
     // Load the agent CA cert (never the key — the hub service user
-    // doesn't need it). Refuse to start without one so an operator
-    // who skipped `hub-admin init-ca` notices immediately rather
-    // than discovering it via failing agent handshakes.
+    // doesn't need it) and the hub's agent-link cert. Refuse to start
+    // without them (or with a pre-PQ ECDSA CA) so an operator notices
+    // immediately rather than via failing agent handshakes.
     let agent_ca_cert = agent_ca::load_ca_cert(&cfg.data_dir).context("load agent CA cert")?;
     let issued_certs = IssuedCertStore::load(&cfg.data_dir).context("load issued-certs.json")?;
+    let reload = Duration::from_secs(cfg.tls_reload_interval_secs.unwrap_or(3600));
+    let hub_link = agent_tls::load_hub_link_resolver(&cfg.data_dir, &agent_ca_cert, reload)?;
     info!(
         ca_cert = %agent_ca::agent_ca_cert_path(&cfg.data_dir).display(),
+        hub_cert = %agent_ca::hub_agent_cert_path(&cfg.data_dir).display(),
         issued_certs = issued_certs.certs.len(),
-        "agent mTLS material loaded"
+        "agent mTLS material loaded (ML-DSA-87)"
     );
+    let issued_certs = Arc::new(RwLock::new(issued_certs));
+    let agent_server_config =
+        agent_tls::agent_server_config(agent_ca_cert, issued_certs.clone(), hub_link)?;
 
     let cfg = Arc::new(cfg);
-    let app_state = AppState::new(cfg.clone(), secret, agent_ca_cert, issued_certs);
+    let app_state = AppState::new(cfg.clone(), secret, issued_certs, agent_server_config);
 
     // Background: re-read issued-certs.json every 30s so hub-admin
     // revoke-cert / issue-cert take effect without a hub restart.
     spawn_issued_certs_reloader(app_state.clone());
-    // Background: evict stale entries from the WS-perimeter replay
-    // cache every 60s.
-    spawn_ws_replay_gc(app_state.clone());
 
     let authed_mode = ListenerMode {
         no_auth: false,
@@ -328,54 +331,11 @@ fn spawn_issued_certs_reloader(state: AppState) {
     });
 }
 
-/// Background task: every 60s, evict stale entries from the WS-
-/// perimeter replay cache so it doesn't grow without bound. The cache
-/// is small (bounded by handshake rate × WS_REPLAY_TTL) so this is
-/// cheap.
-fn spawn_ws_replay_gc(state: AppState) {
+/// Spawn the raw agent listener (`agent_bind`, post-quantum mTLS via
+/// `AppState::agent_tls`). Logs and exits the task on error.
+fn spawn_agent_listener(state: AppState, cfg: Arc<HubConfig>) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(60));
-        tick.tick().await;
-        loop {
-            tick.tick().await;
-            state.gc_ws_replay().await;
-        }
-    });
-}
-
-/// Build a `rustls::ServerConfig` for the agent listener, layering the
-/// custom client-cert verifier on top of the server's cert resolver.
-/// Used by all three TLS modes so the verifier wiring is identical.
-fn build_agent_server_config(
-    state: &AppState,
-    resolver: Arc<dyn rustls::server::ResolvesServerCert>,
-) -> Result<Arc<rustls::ServerConfig>> {
-    let verifier = client_verifier::AgentClientVerifier::new(
-        state.agent_ca.as_ref().clone(),
-        state.issued_certs.clone(),
-    )
-    .map_err(|e| anyhow::anyhow!("build AgentClientVerifier: {e:?}"))?;
-    Ok(Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_client_cert_verifier(verifier)
-        .with_cert_resolver(resolver),
-    ))
-}
-
-/// Spawn the agent listener using `server_config` (which MUST already
-/// have the AgentClientVerifier installed). Logs and exits the task on
-/// error.
-fn spawn_agent_listener(
-    state: AppState,
-    cfg: Arc<HubConfig>,
-    server_config: Arc<rustls::ServerConfig>,
-) {
-    let tls_acceptor = tokio_rustls::TlsAcceptor::from(server_config);
-    tokio::spawn(async move {
-        if let Err(e) = agent_link::run_acceptor(state, cfg, tls_acceptor).await {
+        if let Err(e) = agent_link::run_acceptor(state, cfg).await {
             error!("agent acceptor exited: {e:?}");
         }
     });
@@ -387,52 +347,51 @@ async fn serve_acme(
     browser_bind: SocketAddr,
     app: Router,
 ) -> Result<()> {
-    let cache = DirCache::new(creds::acme_cache_path(&cfg.data_dir));
-    let email = cfg
-        .acme_email
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("acme_email required"))?;
-    let mut acme_state = AcmeConfig::new([cfg.domain.clone()])
-        .contact_push(format!("mailto:{}", email))
-        .cache(cache)
-        .directory_lets_encrypt(cfg.acme_production)
-        .state();
-    let rustls_config = acme_state.default_rustls_config();
-    let browser_acceptor = acme_state.axum_acceptor(rustls_config.clone());
-
-    // Drive ACME state machine in the background.
-    tokio::spawn(async move {
-        loop {
-            match acme_state.next().await {
-                Some(Ok(ev)) => info!("acme event: {ev:?}"),
-                Some(Err(e)) => error!("acme error: {e:?}"),
-                None => break,
-            }
+    let directory_url = cfg.acme_directory.clone().unwrap_or_else(|| {
+        if cfg.acme_production {
+            acme::LETS_ENCRYPT_PRODUCTION
+        } else {
+            acme::LETS_ENCRYPT_STAGING
         }
+        .to_string()
     });
+    let roots = match &cfg.acme_ca_path {
+        Some(path) => {
+            let pem = std::fs::read(path)
+                .with_context(|| format!("read acme_ca_path {}", path.display()))?;
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in term_common::agent_pki::load_pem_cert_chain(&pem)
+                .with_context(|| format!("parse acme_ca_path {}", path.display()))?
+            {
+                roots.add(cert)?;
+            }
+            roots
+        }
+        None => rustls::RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        },
+    };
+    let resolver = Arc::new(acme::AcmeResolver::default());
+    acme::start(
+        acme::Settings {
+            directory_url: directory_url.clone(),
+            contact: cfg.acme_email.clone(),
+            domain: cfg.domain.clone(),
+            cache_dir: creds::acme_cache_path(&cfg.data_dir),
+            roots,
+        },
+        resolver.clone(),
+    )?;
+    // TLS-ALPN-01 validation handshakes are split off by the acceptor
+    // before the browser config (TLS 1.3, PQ policy) is consulted.
+    let browser_config = agent_tls::browser_server_config(resolver.clone(), cfg.tls_pq)?;
+    let browser_acceptor = acme::AcmeAcceptor::new(browser_config, resolver)?;
 
-    // Agent listener: separate `ServerConfig` wrapping our custom
-    // ClientCertVerifier, but reusing the ACME resolver from the
-    // browser config so cert renewals propagate to both endpoints.
-    // The rustls-acme `default_rustls_config()` ServerConfig wraps a
-    // `ResolvesServerCertAcme`; we plug it into a fresh ServerConfig
-    // so we can call `with_client_cert_verifier`. (The original
-    // ServerConfig is `with_no_client_auth()` and can't be mutated.)
-    let acme_resolver: Arc<dyn rustls::server::ResolvesServerCert> =
-        rustls_config.cert_resolver.clone();
-    let agent_server_config = build_agent_server_config(&state, acme_resolver)?;
-    spawn_agent_listener(state.clone(), cfg.clone(), agent_server_config);
+    spawn_agent_listener(state.clone(), cfg.clone());
 
     info!(
-        "term-hub listening on https://{} (acme {} for {}); agent_bind={} (mTLS)",
-        browser_bind,
-        if cfg.acme_production {
-            "PROD"
-        } else {
-            "STAGING"
-        },
-        cfg.domain,
-        cfg.agent_bind,
+        "term-hub listening on https://{} (acme via {} for {}, TLS 1.3, pq={:?}); agent_bind={} (mTLS)",
+        browser_bind, directory_url, cfg.domain, cfg.tls_pq, cfg.agent_bind,
     );
     axum_server::bind(browser_bind)
         .acceptor(browser_acceptor)
@@ -453,11 +412,10 @@ async fn serve_plain(
         browser_bind, cfg.domain, cfg.agent_bind,
     );
 
-    // Intentionally NO raw agent listener: the cert-based auth scheme
-    // requires TLS, and `tls = "off"` is reserved for deployments
-    // where TLS is terminated by an upstream reverse proxy. Such
-    // deployments accept agents on `/agent/connect` via the WSS-
-    // perimeter path (auth via X-Agent-Cert + X-Agent-Auth headers).
+    // Intentionally NO raw agent listener: `tls = "off"` is reserved
+    // for deployments behind an upstream reverse proxy / perimeter.
+    // Such deployments accept agents on `/agent/connect`, which runs
+    // the same post-quantum mTLS inside the WebSocket.
     let _ = (&state, &cfg);
 
     let listener = tokio::net::TcpListener::bind(browser_bind)
@@ -499,27 +457,13 @@ async fn serve_files(
         period.as_secs()
     );
 
-    // Browser server config: no client auth (browsers don't have
-    // client certs). Agent server config: same resolver, but with
-    // our AgentClientVerifier.
-    let browser_server_config = Arc::new(
-        rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver.clone()),
-    );
-    let agent_server_config: Arc<rustls::ServerConfig> = build_agent_server_config(
-        &state,
-        resolver.clone() as Arc<dyn rustls::server::ResolvesServerCert>,
-    )?;
-    spawn_agent_listener(state.clone(), cfg.clone(), agent_server_config);
+    let browser_server_config = agent_tls::browser_server_config(resolver, cfg.tls_pq)?;
+    spawn_agent_listener(state.clone(), cfg.clone());
 
     let rustls_config = axum_server::tls_rustls::RustlsConfig::from_config(browser_server_config);
     info!(
-        "term-hub listening on https://{} (tls=files); agent_bind={} (mTLS)",
-        browser_bind, cfg.agent_bind
+        "term-hub listening on https://{} (tls=files, TLS 1.3, pq={:?}); agent_bind={} (mTLS)",
+        browser_bind, cfg.tls_pq, cfg.agent_bind
     );
     axum_server::bind_rustls(browser_bind, rustls_config)
         .serve(app.into_make_service())
@@ -540,7 +484,7 @@ mod tests {
     use axum::http::{Method, Request, StatusCode, header};
     use tower::ServiceExt;
 
-    use crate::config::{HubConfig, NoAuthConfig, TlsMode};
+    use crate::config::{HubConfig, NoAuthConfig, TlsMode, TlsPq};
     use crate::listener_mode::ListenerMode;
     use crate::state::AppState;
 
@@ -552,9 +496,12 @@ mod tests {
             tls: TlsMode::Off,
             acme_email: None,
             acme_production: false,
+            acme_directory: None,
+            acme_ca_path: None,
             cert_path: None,
             key_path: None,
             tls_reload_interval_secs: None,
+            tls_pq: TlsPq::Require,
             data_dir: PathBuf::from("/tmp"),
             bind: None,
             agent_bind: "[::]:7700".into(),
@@ -582,11 +529,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let signer = term_common::agent_pki::ca::init_ca(&dir, 365).unwrap();
+        let hub = term_common::agent_pki::ca::issue_hub_cert(&signer, &[], 30).unwrap();
+        let chain = term_common::agent_pki::load_pem_cert_chain(hub.cert_pem.as_bytes()).unwrap();
+        let key = term_common::agent_pki::load_pem_private_key(hub.key_pem.as_bytes()).unwrap();
+        let resolver = std::sync::Arc::new(rustls::sign::SingleCertAndKey::from(
+            rustls::sign::CertifiedKey::new(
+                chain,
+                rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).unwrap(),
+            ),
+        ));
+        let issued = std::sync::Arc::new(std::sync::RwLock::new(IssuedCertStore::default()));
+        let agent_cfg = crate::agent_tls::agent_server_config(
+            signer.cert_der.clone(),
+            issued.clone(),
+            resolver,
+        )
+        .unwrap();
         AppState::new(
             std::sync::Arc::new(test_cfg()),
             [0u8; 32],
-            signer.cert_der.clone(),
-            IssuedCertStore::default(),
+            issued,
+            agent_cfg,
         )
     }
 

@@ -2,27 +2,31 @@
 # Install term-agent on this host. Idempotent; refuses to overwrite an
 # existing agent.toml unless --force.
 #
-# As of Phase 4.6 the agent authenticates by client cert (issued via
-# `hub-admin issue-cert` on the hub host) rather than by PSK; the
-# machine_id is bound by the cert's SAN URN, so there's no
-# --machine-id flag anymore.
+# The agent authenticates with an ML-DSA-87 client cert (issued via
+# `hub-admin issue-cert` on the hub host) in a post-quantum mTLS
+# handshake, and pins the hub against the agent CA (--ca); the
+# machine_id is bound by the cert's SAN URN.
 set -euo pipefail
 
 usage() {
   cat <<EOF
-Usage: $0 --hub HOST:PORT --cert PATH --key PATH [options]
+Usage: $0 --hub HUB --cert PATH --key PATH --ca PATH [options]
 
 Required:
-  --hub HOST:PORT          hub's agent_bind, e.g. term.xyz.com:7700
+  --hub HUB                hub's agent_bind (HOST:PORT, e.g. term.xyz.com:7700)
+                           or a perimeter URL (wss://<tunnel>/agent/connect)
   --cert PATH              PEM cert from \`hub-admin issue-cert --id <id>\`
                            (file named <id>.crt; SAN URN encodes the machine_id)
   --key PATH               matching PEM key (file named <id>.key)
+  --ca PATH                agent-ca.crt written next to the cert by
+                           \`hub-admin issue-cert\` (pins the hub's identity)
+
+Optional (wss:// hubs only — the outer HTTPS hop):
+  --hub-ca PATH            PEM CA(s) for the URL's HTTPS cert, when it isn't
+                           publicly trusted (default: webpki-roots)
+  --server-name HOST       HTTPS verify target (default: URL host)
 
 Optional:
-  --hub-ca PATH            PEM CA(s) for the hub's server cert; needed only
-                           when the hub uses tls=files with a private CA
-  --tls on|off             default: on (must match hub)
-  --server-name HOST       cert verify target (default: host part of --hub)
   --shell PATH             default: /bin/bash
 
   --user UNIX_USER         run agent as this user; sets a systemd drop-in
@@ -46,8 +50,8 @@ EOF
 HUB=""
 CERT_SRC=""
 KEY_SRC=""
+CA_SRC=""
 HUB_CA_SRC=""
-TLS="on"
 SERVER_NAME=""
 SHELL_BIN="/bin/bash"
 RUN_USER=""
@@ -68,8 +72,10 @@ while [[ $# -gt 0 ]]; do
     --hub)           HUB="$2";          shift 2 ;;
     --cert)          CERT_SRC="$2";     shift 2 ;;
     --key)           KEY_SRC="$2";      shift 2 ;;
+    --ca)            CA_SRC="$2";       shift 2 ;;
     --hub-ca)        HUB_CA_SRC="$2";   shift 2 ;;
-    --tls)           TLS="$2";          shift 2 ;;
+    --tls)           echo "install-agent: --tls is ignored (the hub link is always TLS)" >&2
+                     shift 2 ;;
     --server-name)   SERVER_NAME="$2";  shift 2 ;;
     --shell)         SHELL_BIN="$2";    shift 2 ;;
     --user)          RUN_USER="$2";     shift 2 ;;
@@ -92,9 +98,10 @@ note() { echo "install-agent: $*"; }
 [[ -n "$HUB"      ]] || die "--hub is required"
 [[ -n "$CERT_SRC" ]] || die "--cert is required"
 [[ -n "$KEY_SRC"  ]] || die "--key is required"
-[[ "$TLS" == "on" || "$TLS" == "off" ]] || die "--tls must be on or off"
+[[ -n "$CA_SRC"   ]] || die "--ca is required (agent-ca.crt from hub-admin issue-cert)"
 [[ -f "$CERT_SRC" ]] || die "cert file not readable: $CERT_SRC"
 [[ -f "$KEY_SRC"  ]] || die "key file not readable: $KEY_SRC"
+[[ -f "$CA_SRC"   ]] || die "ca file not readable: $CA_SRC"
 [[ -z "$HUB_CA_SRC" || -f "$HUB_CA_SRC" ]] || die "hub-ca file not readable: $HUB_CA_SRC"
 
 [[ "$(id -u)" -eq 0 ]] || die "must run as root (try: sudo $0 ...)"
@@ -128,21 +135,24 @@ if [[ -n "$RUN_USER" ]]; then
   chown -R "$RUN_USER:$RUN_USER" "$CONFIG_DIR"
 fi
 
-# --- cert + key (always overwrite — issued certs rotate)
+# --- cert + key + agent CA (always overwrite — issued certs rotate)
 CERT_DST="$CONFIG_DIR/agent.crt"
 KEY_DST="$CONFIG_DIR/agent.key"
+CA_DST="$CONFIG_DIR/agent-ca.crt"
 HUB_CA_DST=""
 note "installing cert -> $CERT_DST"
 install -m 0644 "$CERT_SRC" "$CERT_DST"
 note "installing key  -> $KEY_DST (0600)"
 install -m 0600 "$KEY_SRC" "$KEY_DST"
+note "installing agent CA -> $CA_DST"
+install -m 0644 "$CA_SRC" "$CA_DST"
 if [[ -n "$HUB_CA_SRC" ]]; then
   HUB_CA_DST="$CONFIG_DIR/hub-server-ca.pem"
-  note "installing hub server CA -> $HUB_CA_DST"
+  note "installing hub HTTPS CA -> $HUB_CA_DST"
   install -m 0644 "$HUB_CA_SRC" "$HUB_CA_DST"
 fi
 if [[ -n "$RUN_USER" ]]; then
-  chown "$RUN_USER:$RUN_USER" "$CERT_DST" "$KEY_DST"
+  chown "$RUN_USER:$RUN_USER" "$CERT_DST" "$KEY_DST" "$CA_DST"
   [[ -n "$HUB_CA_DST" ]] && chown "$RUN_USER:$RUN_USER" "$HUB_CA_DST"
 fi
 
@@ -161,7 +171,7 @@ else
 hub         = "$HUB"
 cert_path   = "$CERT_DST"
 key_path    = "$KEY_DST"
-tls         = "$TLS"
+ca_path     = "$CA_DST"
 $hub_ca_line
 $server_name_line
 shell       = "$SHELL_BIN"

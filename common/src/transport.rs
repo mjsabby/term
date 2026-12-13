@@ -1,20 +1,16 @@
 //! Transport abstraction for the agent↔hub mux.
 //!
-//! The wire [`Frame`] protocol is carried over two interchangeable
-//! transports:
+//! The agent ↔ hub link carries the wire [`Frame`] protocol as a
+//! **length-delimited byte stream** over a post-quantum TLS session
+//! (see [`crate::agent_tls`]), either directly over TCP (`agent_bind`)
+//! or tunnelled inside the `/agent/connect` WebSocket (see
+//! [`crate::ws_io`]). (The browser ↔ hub terminal WebSocket uses one
+//! frame per binary message instead; see `hub::proxy`.)
 //!
-//! - a **length-delimited byte stream** (raw TCP or TLS) — the original
-//!   `agent_bind` path, used when the agent and hub share a network;
-//! - **one-frame-per-binary-WebSocket-message** — used when the agent
-//!   dials the hub through an HTTP/WS perimeter (e.g. a Microsoft Dev
-//!   Tunnel), which only forwards HTTP/WebSocket, not arbitrary TCP.
-//!
-//! Both ends (`hub::agent_link::handle_connection` and
-//! `agent::run_session`) are generic over [`FrameRecv`] + [`FrameSend`]
-//! so the mux / session / RPC logic is identical regardless of
-//! transport. This module provides the trait definitions plus the
-//! byte-stream implementations; the WebSocket implementations live in
-//! the hub and agent crates (each over its own `Message` type).
+//! Both ends of the agent link (`hub::agent_link::handle_connection`
+//! and `agent::run_session`) are generic over [`FrameRecv`] +
+//! [`FrameSend`] so the mux / session / RPC logic is independent of the
+//! underlying stream.
 
 use std::future::Future;
 use std::io;
@@ -67,43 +63,18 @@ impl<R: AsyncRead + Unpin + Send> FrameRecv for ByteStreamRecv<R> {
 }
 
 /// [`FrameSend`] over a byte stream. Each `send` writes exactly one
-/// pre-encoded frame; the receiver re-delimits via the length header.
+/// pre-encoded frame and flushes it (a WebSocket-backed stream only
+/// transmits on flush); the receiver re-delimits via the length header.
 pub struct ByteStreamSend<W>(pub W);
 
 impl<W: AsyncWrite + Unpin + Send> FrameSend for ByteStreamSend<W> {
     async fn send(&mut self, bytes: Vec<u8>) -> io::Result<()> {
-        self.0.write_all(&bytes).await
+        self.0.write_all(&bytes).await?;
+        self.0.flush().await
     }
     async fn close(&mut self) {
         let _ = self.0.shutdown().await;
     }
-}
-
-/// Decode one wire frame from a single WebSocket **binary message**
-/// payload (the whole message is exactly one frame). Shared by the hub
-/// and agent WebSocket [`FrameRecv`] impls so the validation is
-/// identical to the byte-stream path. Returns the frame + its wire byte
-/// count.
-pub fn frame_from_ws_payload(data: &[u8]) -> Result<(Frame, u64), FrameError> {
-    if data.len() < HEADER_LEN {
-        return Err(FrameError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "websocket frame shorter than header",
-        )));
-    }
-    let stream_id = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-    let ty_byte = data[4];
-    let len = u32::from_be_bytes([data[5], data[6], data[7], data[8]]);
-    let (ty, len) = Frame::validate_header(stream_id, ty_byte, len)?;
-    if data.len() != HEADER_LEN + len as usize {
-        return Err(FrameError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "websocket frame length mismatch",
-        )));
-    }
-    let payload = data[HEADER_LEN..].to_vec();
-    let total = (HEADER_LEN + payload.len()) as u64;
-    Frame::from_payload(stream_id, ty, payload).map(|f| (f, total))
 }
 
 #[cfg(test)]
@@ -128,25 +99,5 @@ mod tests {
         assert!(matches!(g2.body, Body::Resize { rows: 24, cols: 80 }));
         // Clean EOF between frames -> None.
         assert!(recv.recv().await.unwrap().is_none());
-    }
-
-    #[test]
-    fn ws_payload_decodes_one_frame() {
-        let f = Frame::data(3, b"xyz".to_vec());
-        let bytes = f.encode();
-        let (g, n) = frame_from_ws_payload(&bytes).unwrap();
-        assert_eq!(n as usize, bytes.len());
-        assert_eq!(g.stream_id, 3);
-        assert!(matches!(g.body, Body::Data(d) if d == b"xyz"));
-    }
-
-    #[test]
-    fn ws_payload_rejects_short_and_mismatched() {
-        // Shorter than the 9-byte header.
-        assert!(frame_from_ws_payload(&[0u8; 4]).is_err());
-        // Header claims a length that doesn't match the trailing bytes.
-        let mut bytes = Frame::data(1, b"ab".to_vec()).encode();
-        bytes.push(0xff); // one extra trailing byte
-        assert!(frame_from_ws_payload(&bytes).is_err());
     }
 }
