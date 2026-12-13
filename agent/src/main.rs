@@ -227,7 +227,7 @@ async fn main() -> Result<()> {
         .init();
 
     // Crypto provider for rustls (no default with default-features=off).
-    rustls::crypto::ring::default_provider()
+    ring_crypto_provider()
         .install_default()
         .map_err(|_| anyhow!("install rustls crypto provider"))?;
 
@@ -430,7 +430,9 @@ fn build_tls_connector(cfg: &ResolvedConfig) -> Result<tokio_rustls::TlsConnecto
     } else {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
-    let client_cfg = rustls::ClientConfig::builder()
+    let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .context("select safe TLS protocol versions")?
         .with_root_certificates(roots)
         .with_client_auth_cert(
             cfg.cert_chain.clone(),
@@ -438,6 +440,11 @@ fn build_tls_connector(cfg: &ResolvedConfig) -> Result<tokio_rustls::TlsConnecto
         )
         .context("install agent client cert")?;
     Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
+}
+
+#[allow(deprecated)]
+fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 /// Default path for `agent.toml` when `TERM_AGENT_CONFIG` isn't set.

@@ -68,7 +68,11 @@ impl AgentClientVerifier {
         roots
             .add(agent_ca)
             .expect("agent CA failed to add to RootCertStore");
-        let inner = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+        let inner = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()?;
         Ok(Arc::new(Self {
             inner,
             issued_certs,

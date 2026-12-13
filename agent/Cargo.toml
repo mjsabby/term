@@ -1,6 +1,7 @@
 [package]
 name = "term-agent"
 edition.workspace = true
+rust-version.workspace = true
 version.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -30,7 +31,7 @@ futures-util       = { version = "0.3", default-features = false }
 ## (Dev Tunnel). `handshake` only — we bring our own TLS via tokio-rustls
 ## (ring), so no native-tls / rustls feature here (avoids a second crypto
 ## provider in the binary).
-tokio-tungstenite  = { version = "0.29", default-features = false, features = ["handshake"] }
+tokio-tungstenite  = { version = "0.30", default-features = false, features = ["handshake"] }
 term-common        = { path = "../common", default-features = false }
 
 [target.'cfg(unix)'.dependencies]

@@ -28,6 +28,8 @@ Browser  --HTTPS/WSS-->  Hub  <==mTLS+mux==  Agent  --PTY-->  $SHELL
 | `hub-admin`| `hub-admin`  | OOB passkey registration CLI on the hub host    |
 | `term-dl`  | `term-dl`    | helper run inside the shell to ship a file from the agent host to the browser as a download |
 
+Requires Rust 1.100 or newer (edition 2024).
+
 ```sh
 cargo build --release
 ```

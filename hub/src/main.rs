@@ -356,9 +356,12 @@ fn build_agent_server_config(
     )
     .map_err(|e| anyhow::anyhow!("build AgentClientVerifier: {e:?}"))?;
     Ok(Arc::new(
-        rustls::ServerConfig::builder()
-            .with_client_cert_verifier(verifier)
-            .with_cert_resolver(resolver),
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(resolver),
     ))
 }
 
@@ -500,9 +503,12 @@ async fn serve_files(
     // client certs). Agent server config: same resolver, but with
     // our AgentClientVerifier.
     let browser_server_config = Arc::new(
-        rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(resolver.clone()),
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_cert_resolver(resolver.clone()),
     );
     let agent_server_config: Arc<rustls::ServerConfig> = build_agent_server_config(
         &state,

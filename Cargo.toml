@@ -4,6 +4,7 @@ members = ["common", "agent", "hub", "hub-admin", "term-dl"]
 
 [workspace.package]
 edition = "2024"
+rust-version = "1.100"
 version = "0.1.0"
 license = "MIT"
 publish = false
@@ -16,18 +17,17 @@ tracing          = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow           = "1"
 thiserror        = "2"
-base64           = "0.22"
+base64           = "0.23"
 hmac             = "0.13"
 sha2             = "0.11"
 rand             = "0.10"
 url              = "2"
 toml             = "1"
-uuid             = { version = "1", features = ["v4", "serde"] }
-p256             = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+p256             = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 rustls-pemfile   = "2"
 rustls-pki-types = "1"
-rcgen            = { version = "0.13", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
-x509-parser      = "0.16"
+rcgen            = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }
+x509-parser      = "0.18"
 ring             = "0.17"
 
 [profile.release]

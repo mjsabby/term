@@ -21,8 +21,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, Ia5String, IsCa, KeyPair,
-    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SerialNumber,
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType, SerialNumber, string::Ia5String,
 };
 use rustls_pki_types::CertificateDer;
 use time::OffsetDateTime;
@@ -50,10 +50,8 @@ pub fn agent_ca_key_path(data_dir: &Path) -> PathBuf {
 pub struct CaSigner {
     /// The CA cert (DER).
     pub cert_der: CertificateDer<'static>,
-    /// rcgen-side parsed CertificateParams + private key, ready to
-    /// sign leaves with [`issue_machine_cert`].
-    issuer_params: CertificateParams,
-    issuer_key: KeyPair,
+    /// rcgen-side CA issuer, ready to sign leaves with [`issue_machine_cert`].
+    issuer: Issuer<'static, KeyPair>,
 }
 
 impl std::fmt::Debug for CaSigner {
@@ -127,6 +125,7 @@ pub fn init_ca(data_dir: &Path, validity_days: u64) -> Result<CaSigner> {
     let cert = params.clone().self_signed(&key).context("self-sign CA")?;
     let cert_pem = cert.pem();
     let key_pem = key.serialize_pem();
+    let issuer = Issuer::from_ca_cert_der(cert.der(), key).context("create CA issuer")?;
 
     write_atomic(&cert_path, cert_pem.as_bytes(), 0o644)
         .with_context(|| format!("write {}", cert_path.display()))?;
@@ -135,8 +134,7 @@ pub fn init_ca(data_dir: &Path, validity_days: u64) -> Result<CaSigner> {
 
     Ok(CaSigner {
         cert_der: cert.der().clone(),
-        issuer_params: params,
-        issuer_key: key,
+        issuer,
     })
 }
 
@@ -167,21 +165,17 @@ pub fn load_ca_signer(data_dir: &Path) -> Result<CaSigner> {
         fs::read_to_string(&cert_path).with_context(|| format!("read {}", cert_path.display()))?;
     let key_pem =
         fs::read_to_string(&key_path).with_context(|| format!("read {}", key_path.display()))?;
-    let issuer_params = CertificateParams::from_ca_cert_pem(&cert_pem)
-        .with_context(|| format!("parse CA cert {}", cert_path.display()))?;
     let issuer_key = KeyPair::from_pem(&key_pem)
         .with_context(|| format!("parse CA key {}", key_path.display()))?;
+    let issuer = Issuer::from_ca_cert_pem(&cert_pem, issuer_key)
+        .with_context(|| format!("parse CA cert {}", cert_path.display()))?;
     let chain = super::load_pem_cert_chain(cert_pem.as_bytes())
         .with_context(|| format!("decode {}", cert_path.display()))?;
     let cert_der = chain
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("{} has no CERTIFICATE", cert_path.display()))?;
-    Ok(CaSigner {
-        cert_der,
-        issuer_params,
-        issuer_key,
-    })
+    Ok(CaSigner { cert_der, issuer })
 }
 
 /// Issue a new ECDSA-P256 leaf cert for `machine_id`, signed by `ca`.
@@ -224,11 +218,7 @@ pub fn issue_machine_cert(
     params.serial_number = Some(serial);
 
     let cert = params
-        .signed_by(
-            &leaf_key,
-            &rcgen_cert_from(&ca.issuer_params, &ca.issuer_key)?,
-            &ca.issuer_key,
-        )
+        .signed_by(&leaf_key, &ca.issuer)
         .context("sign leaf with CA")?;
 
     let cert_der = cert.der();
@@ -399,21 +389,6 @@ fn clock_window(days: u64) -> Result<(OffsetDateTime, OffsetDateTime)> {
     )
     .map_err(|e| anyhow!("not_after out of range: {e}"))?;
     Ok((nb, na))
-}
-
-/// Reconstruct the rcgen `Certificate` for the CA so we can call
-/// `signed_by` against it. rcgen wants the CA `Certificate` value
-/// (not just its DER) so it can copy issuer DN + AKI fields into the
-/// leaf.
-fn rcgen_cert_from(params: &CertificateParams, key: &KeyPair) -> Result<rcgen::Certificate> {
-    // self_signed is the only way to get back a `Certificate` from
-    // parsed params; we don't use the produced cert's DER (the
-    // leaf's `issuer` is taken from params.distinguished_name), so
-    // re-signing is cheap and side-effect-free.
-    params
-        .clone()
-        .self_signed(key)
-        .context("rebuild rcgen Certificate for CA params")
 }
 
 /// Mirror of `is_valid_machine_id` from `hub::config` — duplicated

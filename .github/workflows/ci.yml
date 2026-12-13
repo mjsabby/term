@@ -53,7 +53,7 @@ jobs:
             run_tests: true
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install rust toolchain
         shell: bash
@@ -71,14 +71,14 @@ jobs:
           cargo --version
 
       - name: Cache cargo registry + target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
           # Bust cache when the lockfile or rust version changes.
-          key: ${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.toml') }}-v1
+          key: ${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.toml', 'Cargo.lock') }}-v1
           restore-keys: |
             ${{ matrix.target }}-cargo-
 
@@ -168,7 +168,7 @@ jobs:
           ls -la artifacts
 
       - name: upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: term-${{ matrix.target }}
           path: artifacts/*
@@ -184,12 +184,13 @@ jobs:
     name: lint
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install rust toolchain
         shell: bash
         run: |
           set -euo pipefail
           rustup toolchain install stable --profile minimal --component rustfmt
+          rustup toolchain install 1.100 --profile minimal
           rustup default stable
           cargo --version
 
@@ -199,6 +200,9 @@ jobs:
       - name: rustfmt --check
         continue-on-error: false
         run: cargo fmt --all -- --check
+
+      - name: Rust 1.100 compatibility
+        run: cargo +1.100 check --workspace --all-targets --locked
 
       - name: cargo tree (no openssl)
         # Belt-and-braces: Phase 4.4 removed openssl-sys; if a future
@@ -232,7 +236,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Compute release metadata
         id: meta
@@ -258,7 +262,7 @@ jobs:
           echo "Release tag: ${tag}"
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           # Each target uploaded a `term-<target>` artifact; pull them all
           # into their own subdirs (no merge — same binary names collide).

@@ -411,6 +411,7 @@ fn extract_auth_data(att_obj: &[u8]) -> Result<Vec<u8>, WebauthnError> {
 mod tests {
     use super::*;
     use p256::ecdsa::{SigningKey, signature::Signer as _};
+    use p256::elliptic_curve::Generate as _;
 
     /// Build an attestationObject of the form
     /// `{"fmt": "none", "attStmt": {}, "authData": h'<bytes>'}`.
@@ -477,8 +478,8 @@ mod tests {
 
     fn signing_key_to_sec1_xy(sk: &SigningKey) -> ([u8; 32], [u8; 32]) {
         let vk = sk.verifying_key();
-        let point = vk.to_encoded_point(false); // uncompressed
-        let bytes = point.as_bytes();
+        let point = vk.to_sec1_point(false); // uncompressed
+        let bytes = point.as_ref();
         assert_eq!(bytes[0], 0x04);
         let mut x = [0u8; 32];
         x.copy_from_slice(&bytes[1..33]);
@@ -537,7 +538,7 @@ mod tests {
         let challenge = Challenge([9u8; 32]);
         let chal_b64 = challenge.to_b64url();
 
-        let sk = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let sk = SigningKey::generate();
         let (x, y) = signing_key_to_sec1_xy(&sk);
         let mut sec1 = [0u8; 65];
         sec1[0] = 0x04;
@@ -590,7 +591,7 @@ mod tests {
         let challenge = Challenge([9u8; 32]);
         let chal_b64 = challenge.to_b64url();
 
-        let sk = SigningKey::random(&mut p256::elliptic_curve::rand_core::OsRng);
+        let sk = SigningKey::generate();
         let (x, y) = signing_key_to_sec1_xy(&sk);
         let mut sec1 = [0u8; 65];
         sec1[0] = 0x04;
