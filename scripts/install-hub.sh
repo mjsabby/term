@@ -269,7 +269,13 @@ fi
 
 # --- state dir
 mkdir -p "$DATA_DIR"
-chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR"
+# The directory only, never its contents: the hub creates its own files and
+# hub-admin hands the ones it writes to this directory's owner. A recursive
+# chown on re-runs would give the hub user the root-only agent CA key (the
+# hub owns this directory, so it could even rename the key to dodge a
+# name-based exclusion). Owning the top level also stops systemd's
+# StateDirectory= from re-chowning the tree.
+chown "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR"
 chmod 0750 "$DATA_DIR"
 
 # --- systemd unit + drop-in (service user)

@@ -91,8 +91,8 @@ $DlExe = Join-Path $BuildDir "term-dl.exe"
 
 $runAsAccount = if ($RunAsDomain) { "$RunAsDomain\$RunAsUser" } else { $RunAsUser }
 try {
-  $runAsSid = (New-Object System.Security.Principal.NTAccount $runAsAccount)
-              .Translate([System.Security.Principal.SecurityIdentifier])
+  $runAsSid = (New-Object System.Security.Principal.NTAccount $runAsAccount).Translate(
+                [System.Security.Principal.SecurityIdentifier])
 } catch {
   Die "user $runAsAccount does not exist: $_"
 }

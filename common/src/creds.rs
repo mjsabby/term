@@ -124,6 +124,18 @@ impl CredentialStore {
     /// Write the store to `path.tmp` then `rename` over the real file.
     /// Caller is responsible for holding the advisory lock around this.
     pub fn save_atomic(&self, data_dir: &Path) -> Result<(), StoreError> {
+        self.save_atomic_owned(data_dir, None)
+    }
+
+    /// [`Self::save_atomic`], but the new file is `fchown`ed to `owner`
+    /// `(uid, gid)` before the rename. `hub-admin` runs as root and
+    /// passes the data_dir owner (the hub service user) so the hub can
+    /// still read and rewrite the store.
+    pub fn save_atomic_owned(
+        &self,
+        data_dir: &Path,
+        owner: Option<(u32, u32)>,
+    ) -> Result<(), StoreError> {
         let final_path = credentials_path(data_dir);
         let mut tmp_path = final_path.clone();
         tmp_path.set_extension("json.tmp");
@@ -133,11 +145,18 @@ impl CredentialStore {
             source: e,
         })?;
         {
+            // Fresh file (O_EXCL) so a planted symlink/hardlink at the tmp
+            // path is never written through or chowned.
+            let _ = std::fs::remove_file(&tmp_path);
             let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             opts.mode(0o600);
             let mut tmp = opts.open(&tmp_path).map_err(|e| StoreError::Io {
+                path: tmp_path.clone(),
+                source: e,
+            })?;
+            set_owner(&tmp, owner).map_err(|e| StoreError::Io {
                 path: tmp_path.clone(),
                 source: e,
             })?;
@@ -189,18 +208,52 @@ impl CredentialStore {
 /// in the hub and hub-admin crates. This function only ensures the lock
 /// file exists with the right permissions.
 pub fn ensure_lock_file(data_dir: &Path) -> Result<PathBuf, StoreError> {
+    ensure_lock_file_owned(data_dir, None)
+}
+
+/// [`ensure_lock_file`], `fchown`ing a newly created lock file to `owner`.
+pub fn ensure_lock_file_owned(
+    data_dir: &Path,
+    owner: Option<(u32, u32)>,
+) -> Result<PathBuf, StoreError> {
     let p = lock_path(data_dir);
-    if !p.exists() {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        opts.open(&p).map_err(|e| StoreError::Io {
-            path: p.clone(),
-            source: e,
-        })?;
-    }
+    create_lock_file(&p, 0o600, owner).map_err(|e| StoreError::Io {
+        path: p.clone(),
+        source: e,
+    })?;
     Ok(p)
+}
+
+/// Create a zero-byte lock file at `path` if it doesn't exist yet,
+/// `fchown`ing it to `owner`. An existing file is left untouched.
+pub(crate) fn create_lock_file(
+    path: &Path,
+    _mode: u32,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(_mode);
+    match opts.open(path) {
+        Ok(f) => set_owner(&f, owner),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// `fchown` an open file to `owner` `(uid, gid)` when it differs from the
+/// current owner. No-op for `None` and on non-Unix targets.
+pub(crate) fn set_owner(_f: &File, _owner: Option<(u32, u32)>) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some((uid, gid)) = _owner {
+        use std::os::unix::fs::MetadataExt;
+        let m = _f.metadata()?;
+        if (m.uid(), m.gid()) != (uid, gid) {
+            std::os::unix::fs::fchown(_f, Some(uid), Some(gid))?;
+        }
+    }
+    Ok(())
 }
 
 /// Load or generate the HMAC secret used for registration envelopes.

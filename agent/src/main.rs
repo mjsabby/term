@@ -1097,6 +1097,7 @@ async fn build_session_list_json(sessions: &Arc<session::SessionManager>) -> Vec
     struct Info {
         id: String,
         idle_secs: u64,
+        age_ms: u64,
         attached: usize,
         has_controller: bool,
     }
@@ -1114,6 +1115,8 @@ async fn build_session_list_json(sessions: &Arc<session::SessionManager>) -> Vec
             idle_secs: now
                 .saturating_duration_since(s.last_attached_at().await)
                 .as_secs(),
+            age_ms: u64::try_from(now.saturating_duration_since(s.created_at).as_millis())
+                .unwrap_or(u64::MAX),
             attached: s.attached_count().await,
             has_controller: s.controller().await.is_some(),
         });
@@ -1726,5 +1729,51 @@ mod tests {
             });
         }
         assert_eq!(types, vec!["Begin", "Chunk", "End"]);
+    }
+
+    /// The session list carries each session's age so the browser can
+    /// restore tabs in the order they were opened.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_list_reports_age_in_creation_order() {
+        if !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let limits = Limits {
+            scrollback_cap_bytes: 64 * 1024,
+            idle_ttl: Duration::from_secs(3600),
+            max_pending_pastes_per_stream: 4,
+            max_pending_groups_per_stream: 4,
+            max_sessions: 8,
+        };
+        let mgr = session::SessionManager::new("/bin/sh".into(), limits);
+        // Ids sort opposite to creation order.
+        mgr.lookup_or_spawn(&"zz-older".into(), (24, 80))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        mgr.lookup_or_spawn(&"aa-newer".into(), (24, 80))
+            .await
+            .unwrap();
+
+        let list: serde_json::Value =
+            serde_json::from_slice(&build_session_list_json(&mgr).await).unwrap();
+        let age = |id: &str| {
+            list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["id"] == id)
+                .unwrap()["age_ms"]
+                .as_u64()
+                .unwrap()
+        };
+        assert!(age("zz-older") >= age("aa-newer") + 20);
+
+        for id in ["zz-older", "aa-newer"] {
+            if let Some(s) = mgr.remove(&id.into()).await {
+                s.kill().await;
+            }
+        }
     }
 }

@@ -306,20 +306,32 @@ disconnects, the browser auto-reconnects with exponential backoff
 (500ms → 30s, with jitter) and the tab status pulses orange until the
 agent reappears.
 
+Closing the browser only detaches. Opening the hub without a `#…`
+fragment (new window, plain bookmark) checks every connected agent
+and, when some sessions have no tab attached anywhere, shows a
+`restore` bar that reopens them in the order they were created.
+Sessions attached in another browser are not offered; open those
+from the sessions panel.
+
 Sessions survive having no clients attached. After **24 h** with
-zero attached clients (configurable later via `agent.toml`) the
+zero attached clients (`[limits] idle_ttl_secs` in `agent.toml`) the
 session is garbage-collected and the shell is killed.
 
 ### Listing / killing sessions
 
 Each machine row in the sidebar has a `sessions ▾` toggle that opens
-a panel showing the agent's live sessions with attached counts, idle
-time, and a `× kill` button. Backed by HTTP:
+a panel showing the agent's live sessions (oldest first) with attached
+counts, idle time, age, an `open` button that attaches a tab, and a
+`× kill` button. Backed by HTTP:
 
 ```
 GET    /api/machines/{id}/sessions               // returns {"sessions":[…]}
 DELETE /api/machines/{id}/sessions/{session_id}  // returns {"killed":true|false}
 ```
+
+Each session entry is `{id, idle_secs, age_ms, attached,
+has_controller}`; `age_ms` (time since creation) is absent for agents
+older than the restore feature.
 
 Both require the bearer token from login. Under the hood the hub runs
 a stream-0 RPC to the agent (request_id + oneshot wait, 5s timeout)

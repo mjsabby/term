@@ -175,7 +175,7 @@ fn cmd_add(args: &[String]) -> Result<()> {
         .unwrap_or_else(|| format!("cred-{}", &cred_id_b64[..cred_id_b64.len().min(8)]));
 
     // Mutate the store under the advisory lock.
-    creds::ensure_lock_file(&dir).context("ensure lock")?;
+    creds::ensure_lock_file_owned(&dir, data_dir_owner(&dir)).context("ensure lock")?;
     let _guard = FileLock::acquire_exclusive(&creds::lock_path(&dir)).context("flock")?;
     let mut store = CredentialStore::load(&dir).context("load credentials.json")?;
     if store
@@ -193,7 +193,9 @@ fn cmd_add(args: &[String]) -> Result<()> {
         credential_public_key_b64: pubkey_b64,
         sign_count: registered.sign_count,
     });
-    store.save_atomic(&dir).context("save credentials.json")?;
+    store
+        .save_atomic_owned(&dir, data_dir_owner(&dir))
+        .context("save credentials.json")?;
 
     println!("ok: added credential label={label} id={cred_id_b64}");
     Ok(())
@@ -215,7 +217,7 @@ fn cmd_list() -> Result<()> {
 fn cmd_remove(args: &[String]) -> Result<()> {
     let target = args.first().ok_or_else(|| anyhow!("missing target"))?;
     let dir = data_dir();
-    creds::ensure_lock_file(&dir)?;
+    creds::ensure_lock_file_owned(&dir, data_dir_owner(&dir))?;
     let _guard = FileLock::acquire_exclusive(&creds::lock_path(&dir)).context("flock")?;
     let mut store = CredentialStore::load(&dir)?;
     let before = store.credentials.len();
@@ -252,7 +254,7 @@ fn cmd_remove(args: &[String]) -> Result<()> {
     if removed == 0 {
         bail!("no credential matched {target}");
     }
-    store.save_atomic(&dir)?;
+    store.save_atomic_owned(&dir, data_dir_owner(&dir))?;
     println!("ok: removed {removed} credential(s)");
     Ok(())
 }
@@ -288,7 +290,8 @@ fn cmd_init_ca(args: &[String]) -> Result<()> {
     std::fs::create_dir_all(&dir).with_context(|| format!("create data_dir {}", dir.display()))?;
     let ca = if rotate {
         // Hold the issued-certs lock: rotation moves issued-certs.json.
-        IssuedCertStore::ensure_lock_file(&dir).context("ensure issued-certs lock")?;
+        IssuedCertStore::ensure_lock_file_owned(&dir, data_dir_owner(&dir))
+            .context("ensure issued-certs lock")?;
         let _guard = FileLock::acquire_exclusive(&issued_certs_lock_path(&dir))
             .context("flock issued-certs")?;
         let (ca, backups) = ca::rotate_ca(&dir, days).context("rotate CA")?;
@@ -439,7 +442,8 @@ fn cmd_issue_cert(args: &[String]) -> Result<()> {
 
     // Track the issuance in issued-certs.json so the hub will allow
     // this fingerprint at TLS-handshake time.
-    IssuedCertStore::ensure_lock_file(&dir).context("ensure issued-certs lock")?;
+    IssuedCertStore::ensure_lock_file_owned(&dir, data_dir_owner(&dir))
+        .context("ensure issued-certs lock")?;
     let _guard =
         FileLock::acquire_exclusive(&issued_certs_lock_path(&dir)).context("flock issued-certs")?;
     let mut store = IssuedCertStore::load(&dir).context("load issued-certs.json")?;
@@ -461,7 +465,9 @@ fn cmd_issue_cert(args: &[String]) -> Result<()> {
         not_after_unix: issued.not_after_unix,
         label,
     });
-    store.save_atomic(&dir).context("save issued-certs.json")?;
+    store
+        .save_atomic_owned(&dir, data_dir_owner(&dir))
+        .context("save issued-certs.json")?;
 
     println!("ok: issued cert for machine_id={id} (ML-DSA-87)");
     println!("  cert:        {}", cert_path.display());
@@ -529,7 +535,8 @@ fn cmd_revoke_cert(args: &[String]) -> Result<()> {
     }
 
     let dir = data_dir();
-    IssuedCertStore::ensure_lock_file(&dir).context("ensure issued-certs lock")?;
+    IssuedCertStore::ensure_lock_file_owned(&dir, data_dir_owner(&dir))
+        .context("ensure issued-certs lock")?;
     let _guard =
         FileLock::acquire_exclusive(&issued_certs_lock_path(&dir)).context("flock issued-certs")?;
     let mut store = IssuedCertStore::load(&dir).context("load issued-certs.json")?;
@@ -541,7 +548,9 @@ fn cmd_revoke_cert(args: &[String]) -> Result<()> {
     if removed == 0 {
         bail!("no matching cert in issued-certs.json");
     }
-    store.save_atomic(&dir).context("save issued-certs.json")?;
+    store
+        .save_atomic_owned(&dir, data_dir_owner(&dir))
+        .context("save issued-certs.json")?;
     println!(
         "ok: removed {removed} cert entry(ies); hub will pick up the revocation on its next reload"
     );

@@ -47,6 +47,11 @@
     </aside>
     <main>
       <div id="tab-bar" role="tablist"></div>
+      <div id="restore-bar" role="status" hidden>
+        <span id="restore-text"></span>
+        <button id="restore-btn" type="button">restore</button>
+        <button id="restore-dismiss" type="button" title="dismiss">×</button>
+      </div>
       <div id="terminal-container"></div>
       <div id="search-bar" hidden>
         <input id="search-input" type="text" placeholder="search (Enter=next, Shift+Enter=prev, Esc=close)"

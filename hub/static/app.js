@@ -2,7 +2,9 @@
 //
 // State that survives a page reload lives in the URL fragment:
 //   #m:sid,m:sid,...
-// where `m` is a machine id and `sid` is a tmux session id.
+// where `m` is a machine id and `sid` is a tmux session id. A visit
+// without a fragment offers to reopen the sessions no tab is attached
+// to (see offerRestore), since the agents keep them running.
 //
 // Auth state (bearer token) lives only in the `token` module-level
 // variable; a refresh forces re-auth via passkey. When the hub
@@ -429,6 +431,7 @@ async function enterApp() {
     }
   }
   if (tabs.length > 0) activateTab(0);
+  else offerRestore().catch((e) => console.warn('restore offer failed', e));
   window.addEventListener('resize', onResize);
   bindSearchUi();
 }
@@ -467,17 +470,22 @@ function renderMachines() {
     const add = document.createElement('button');
     add.className = 'new'; add.type = 'button'; add.title = 'new tab';
     add.textContent = '+';
+    // Grouped so both buttons wrap to a second line together when the
+    // machine name is long.
+    const actions = document.createElement('span');
+    actions.className = 'actions';
+    actions.appendChild(sessionsBtn);
+    actions.appendChild(add);
     row.appendChild(label);
     row.appendChild(id);
-    row.appendChild(sessionsBtn);
-    row.appendChild(add);
+    row.appendChild(actions);
     const panel = document.createElement('div');
     panel.className = 'sessions-panel';
     panel.hidden = true;
     li.appendChild(row);
     li.appendChild(panel);
     row.addEventListener('click', (ev) => {
-      if (ev.target === add || ev.target === sessionsBtn) return;
+      if (actions.contains(ev.target)) return;
       openTab(m.id, newSessionId(), /*activate*/ true);
     });
     add.addEventListener('click', (ev) => {
@@ -506,34 +514,26 @@ function setPanelStatus(panel, text, isErr) {
 }
 
 /// Fetch the agent's session list via the new admin API and render it
-/// in `panel`. Each entry shows id + attached count + idle time + a
-/// kill button. Refreshes on its own after a kill so the user sees
-/// the entry disappear.
+/// in `panel`. Each entry shows id + attached count + idle time + age,
+/// an open button and a kill button. Refreshes on its own after a kill
+/// so the user sees the entry disappear.
 async function refreshSessionsPanel(machineId, panel) {
   setPanelStatus(panel, 'loading…');
-  let data;
+  let sessions;
   try {
-    const res = await fetch(`/api/machines/${encodeURIComponent(machineId)}/sessions`, {
-      headers: authHeaders(),
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      setPanelStatus(panel, `error ${res.status}: ${text}`, true);
-      return;
-    }
-    data = await res.json();
+    sessions = await fetchSessions(machineId);
   } catch (e) {
-    setPanelStatus(panel, `fetch failed: ${e}`, true);
+    setPanelStatus(panel, e.message || String(e), true);
     return;
   }
-  if (!data.sessions || data.sessions.length === 0) {
+  if (sessions.length === 0) {
     setPanelStatus(panel, 'no live sessions');
     return;
   }
   panel.textContent = '';
   const list = document.createElement('ul');
   list.className = 'sessions-list';
-  for (const s of data.sessions) {
+  for (const s of sessions) {
     const row = document.createElement('li');
     const idSpan = document.createElement('span');
     idSpan.className = 'sid'; idSpan.textContent = s.id;
@@ -541,7 +541,14 @@ async function refreshSessionsPanel(machineId, panel) {
     meta.className = 'meta';
     const ctrl = s.has_controller ? '●' : '○';
     const idle = formatIdle(s.idle_secs);
-    meta.textContent = `${ctrl} ${s.attached} attached · idle ${idle}`;
+    const age = s.age_ms != null ? ` · up ${formatIdle(Math.floor(s.age_ms / 1000))}` : '';
+    meta.textContent = `${ctrl} ${s.attached} attached · idle ${idle}${age}`;
+    const open = document.createElement('button');
+    open.className = 'sess-open';
+    open.type = 'button';
+    open.textContent = 'open';
+    open.title = `open session ${s.id} in a tab`;
+    open.addEventListener('click', () => openTab(machineId, s.id, /*activate*/ true));
     const kill = document.createElement('button');
     kill.className = 'sess-kill';
     kill.type = 'button';
@@ -566,10 +573,79 @@ async function refreshSessionsPanel(machineId, panel) {
     });
     row.appendChild(idSpan);
     row.appendChild(meta);
+    row.appendChild(open);
     row.appendChild(kill);
     list.appendChild(row);
   }
   panel.appendChild(list);
+}
+
+/// GET the agent's live sessions for one machine, oldest first. Throws
+/// on HTTP or network errors (e.g. 503 when the agent isn't connected).
+async function fetchSessions(machineId) {
+  let res;
+  try {
+    res = await fetch(`/api/machines/${encodeURIComponent(machineId)}/sessions`, {
+      headers: authHeaders(),
+    });
+  } catch (e) {
+    throw new Error(`fetch failed: ${e}`);
+  }
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`error ${res.status}: ${text}`);
+  }
+  const data = await res.json();
+  // Oldest first approximates the order the tabs were opened in. Agents
+  // that predate `age_ms` fall back to id order.
+  return (data.sessions || []).slice().sort((a, b) =>
+    ((b.age_ms ?? -1) - (a.age_ms ?? -1)) || a.id.localeCompare(b.id));
+}
+
+/// Tabs live only in the URL fragment, so a visit without one starts
+/// empty even though the agents still run every session from before.
+/// Offer to reopen the sessions that no tab (here or elsewhere) is
+/// attached to. Offline agents are skipped.
+async function offerRestore() {
+  const lists = await Promise.allSettled(machines.map(m => fetchSessions(m.id)));
+  const found = [];
+  lists.forEach((r, i) => {
+    if (r.status !== 'fulfilled') return;
+    for (const s of r.value) {
+      if (s.attached === 0) {
+        found.push({ machineId: machines[i].id, sessionId: s.id, ageMs: s.age_ms ?? -1 });
+      }
+    }
+  });
+  // Oldest first across machines; each agent measures ages within the same
+  // request burst, so they compare well enough. The sort is stable, so
+  // sessions without an age keep their per-machine order.
+  found.sort((a, b) => b.ageMs - a.ageMs);
+  const isOpen = (f) => tabs.some(t => t.machineId === f.machineId && t.sessionId === f.sessionId);
+  if (found.every(isOpen)) return;
+
+  const perMachine = new Map();
+  for (const f of found) perMachine.set(f.machineId, (perMachine.get(f.machineId) || 0) + 1);
+  const where = Array.from(perMachine, ([id, count]) => `${machinesById.get(id).label} ×${count}`)
+    .join(', ');
+  const n = found.length;
+  $('#restore-text').textContent =
+    `${n} session${n === 1 ? '' : 's'} from an earlier visit ${n === 1 ? 'is' : 'are'} still running: ${where}`;
+
+  const bar = $('#restore-bar');
+  const hide = () => { bar.hidden = true; onResize(); };
+  $('#restore-btn').onclick = () => {
+    const todo = found.filter(f => !isOpen(f));
+    hide();
+    for (const f of todo) openTab(f.machineId, f.sessionId, /*activate*/ false);
+    if (todo.length > 0) {
+      activateTab(tabs.findIndex(t =>
+        t.machineId === todo[0].machineId && t.sessionId === todo[0].sessionId));
+    }
+  };
+  $('#restore-dismiss').onclick = hide;
+  bar.hidden = false;
+  onResize();
 }
 
 function formatIdle(secs) {

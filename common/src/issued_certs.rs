@@ -92,30 +92,32 @@ impl IssuedCertStore {
     /// holding the advisory file lock around the read-modify-write
     /// cycle.
     pub fn save_atomic(&self, data_dir: &Path) -> io::Result<()> {
+        self.save_atomic_owned(data_dir, None)
+    }
+
+    /// [`Self::save_atomic`], but the new file is `fchown`ed to `owner`
+    /// `(uid, gid)` before the rename. `hub-admin` runs as root and
+    /// passes the data_dir owner (the hub service user) so the hub can
+    /// still read the allowlist.
+    pub fn save_atomic_owned(&self, data_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
         let path = issued_certs_path(data_dir);
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
         let tmp = parent.join(format!(".{ISSUED_CERTS_FILE}.tmp"));
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("encode JSON: {e}")))?;
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o640)
-                .open(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
+            // Fresh file (O_EXCL) so a planted symlink/hardlink at the tmp
+            // path is never written through or chowned.
+            let _ = fs::remove_file(&tmp);
+            let mut opts = fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o640);
+            }
+            let mut f = opts.open(&tmp)?;
+            crate::creds::set_owner(&f, owner)?;
             f.write_all(&json)?;
             f.sync_all()?;
         }
@@ -126,11 +128,13 @@ impl IssuedCertStore {
     /// Ensure the lock file exists. Called once by hub-admin before
     /// it tries to acquire the flock.
     pub fn ensure_lock_file(data_dir: &Path) -> io::Result<()> {
-        let p = issued_certs_lock_path(data_dir);
-        if !p.exists() {
-            fs::write(&p, b"")?;
-        }
-        Ok(())
+        Self::ensure_lock_file_owned(data_dir, None)
+    }
+
+    /// [`Self::ensure_lock_file`], `fchown`ing a newly created lock file
+    /// to `owner`.
+    pub fn ensure_lock_file_owned(data_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<()> {
+        crate::creds::create_lock_file(&issued_certs_lock_path(data_dir), 0o644, owner)
     }
 
     /// Linear scan by fingerprint. Hub uses this on every accepted
@@ -184,6 +188,16 @@ mod tests {
         let loaded = IssuedCertStore::load(&dir).unwrap();
         assert_eq!(loaded.certs.len(), 2);
         assert_eq!(loaded.certs[0].machine_id, "alpha");
+    }
+
+    #[test]
+    fn save_replaces_stale_tmp_file() {
+        let dir = temp_dir("stale");
+        fs::write(dir.join(format!(".{ISSUED_CERTS_FILE}.tmp")), b"junk").unwrap();
+        let mut s = IssuedCertStore::default();
+        s.certs.push(sample("fp1", "alpha"));
+        s.save_atomic(&dir).unwrap();
+        assert_eq!(IssuedCertStore::load(&dir).unwrap().certs.len(), 1);
     }
 
     #[test]

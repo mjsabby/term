@@ -82,6 +82,10 @@ pub struct SessionInfo {
     pub id: String,
     /// Seconds since this session was last attached or detached.
     pub idle_secs: u64,
+    /// Milliseconds since this session was created (orders sessions by
+    /// creation). `None` from agents that predate the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_ms: Option<u64>,
     /// Number of browser tabs currently attached.
     pub attached: usize,
     /// Whether there is a current controller (any one of the attached

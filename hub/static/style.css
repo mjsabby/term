@@ -217,6 +217,34 @@ main {
 .tab .status.error    { background: #f38ba8; }
 .tab .status.connecting { background: #f9e2af; }
 
+#restore-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  background: #11141c;
+  border-bottom: 1px solid #1e2230;
+  color: #cdd6f4;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+#restore-bar[hidden] { display: none; }
+#restore-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#restore-bar button {
+  appearance: none;
+  background: transparent;
+  border: 1px solid #313244;
+  color: #9399b2;
+  border-radius: 4px;
+  padding: 2px 10px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+#restore-bar button:hover { color: #cdd6f4; border-color: #585b70; }
+#restore-bar #restore-btn { background: #5876b6; border-color: #5876b6; color: #fff; }
+#restore-bar #restore-btn:hover { background: #6688c8; }
+
 #terminal-container {
   flex: 1;
   position: relative;
@@ -435,13 +463,30 @@ main { position: relative; }
 .tab .ctrl-pill .ctrl-btn:hover { opacity: 1; }
 
 /* Sessions admin panel (per-machine sidebar). Toggled by the
-   "sessions ▾" button next to each machine row. */
-.machines li .machine-row {
+   "sessions ▾" button next to each machine row, which it stacks under. */
+#machines > li {
+  flex-direction: column;
+  align-items: stretch;
+}
+#machines li .machine-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+/* Content-sized label so long names push the buttons onto a second
+   line instead of being squeezed. */
+#machines li .machine-row .label { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+#machines li .machine-row .id { margin-left: 0; }
+#machines li .machine-row .actions {
+  margin-left: auto;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
 }
-.machines li .sessions-toggle {
+#machines li .machine-row .new { margin-left: 0; }
+#machines li .sessions-toggle {
+  white-space: nowrap;
   appearance: none;
   background: transparent;
   border: 1px solid #313244;
@@ -451,8 +496,8 @@ main { position: relative; }
   font-size: 11px;
   cursor: pointer;
 }
-.machines li .sessions-toggle:hover { background: #1e1e2e; }
-.machines li .sessions-panel {
+#machines li .sessions-toggle:hover { background: #1e1e2e; }
+#machines li .sessions-panel {
   margin-top: 4px;
   padding: 6px 8px;
   background: #11141c;
@@ -460,10 +505,10 @@ main { position: relative; }
   border-radius: 6px;
   font-size: 12px;
 }
-.machines li .sessions-panel[hidden] { display: none; }
-.machines li .sessions-status { color: #6c7086; }
-.machines li .sessions-status.err { color: #f38ba8; }
-.machines li ul.sessions-list {
+#machines li .sessions-panel[hidden] { display: none; }
+#machines li .sessions-status { color: #6c7086; }
+#machines li .sessions-status.err { color: #f38ba8; }
+#machines li ul.sessions-list {
   list-style: none;
   padding: 0;
   margin: 0;
@@ -471,23 +516,35 @@ main { position: relative; }
   flex-direction: column;
   gap: 4px;
 }
-.machines li ul.sessions-list > li {
+#machines li ul.sessions-list > li {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 2px 6px;
   padding: 3px 0;
   border-top: 1px solid #1e1e2e;
 }
-.machines li ul.sessions-list > li:first-child { border-top: 0; }
-.machines li .sid {
+#machines li ul.sessions-list > li:first-child { border-top: 0; }
+#machines li .sid {
   font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
   color: #cdd6f4;
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* Second line of each session row, under the id and buttons. */
+#machines li .meta {
+  order: 1;
+  flex-basis: 100%;
+  color: #6c7086;
+  font-size: 11px;
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.machines li .meta { color: #6c7086; white-space: nowrap; }
-.machines li .sess-kill {
+#machines li .sess-kill {
   appearance: none;
   background: transparent;
   border: 1px solid #45475a;
@@ -497,5 +554,16 @@ main { position: relative; }
   font-size: 11px;
   cursor: pointer;
 }
-.machines li .sess-kill:hover { background: rgba(243, 139, 168, 0.10); }
-.machines li .sess-kill:disabled { opacity: 0.5; cursor: default; }
+#machines li .sess-kill:hover { background: rgba(243, 139, 168, 0.10); }
+#machines li .sess-open {
+  appearance: none;
+  background: transparent;
+  border: 1px solid #45475a;
+  color: #89b4fa;
+  border-radius: 4px;
+  padding: 0 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+#machines li .sess-open:hover { background: rgba(137, 180, 250, 0.10); }
+#machines li .sess-kill:disabled { opacity: 0.5; cursor: default; }
