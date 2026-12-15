@@ -18,6 +18,11 @@ ConfigurationDirectory=term-agent
 ConfigurationDirectoryMode=0750
 ReadOnlyPaths=/etc/term-agent
 
+# /var/lib/term-agent, owned by the service user: the [ssh] host key
+# (generated on first start) lives here by default.
+StateDirectory=term-agent
+StateDirectoryMode=0700
+
 # Agent dials the hub on startup. No inbound port is needed.
 # Outbound connections only.
 

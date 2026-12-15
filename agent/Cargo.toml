@@ -10,6 +10,13 @@ publish.workspace = true
 name = "term-agent"
 path = "src/main.rs"
 
+[features]
+## Embedded SSH server (tinyssh): with `[ssh]` in agent.toml, every SSH
+## login is a term session, reachable from the web UI too. tinyssh only
+## builds for x86-64 with VAES/VPCLMULQDQ (Zen 3+, Ice Lake+) and needs
+##   RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"'
+ssh = ["dep:tinyssh", "dep:sha2", "dep:socket2"]
+
 [dependencies]
 tokio              = { workspace = true }
 ## aws-lc-rs: needed for ML-KEM-1024 key exchange + ML-DSA-87 certs on
@@ -35,6 +42,11 @@ futures-util       = { version = "0.3", default-features = false }
 ## crypto provider in the binary).
 tokio-tungstenite  = { version = "0.30", default-features = false, features = ["handshake"] }
 term-common        = { path = "../common", default-features = false }
+tinyssh            = { git = "https://github.com/mjsabby/tinyssh", branch = "main", optional = true }
+sha2               = { workspace = true, optional = true }
+## Already in the tree via tokio; the SSH listener needs dual-stack
+## binds and TCP keepalive, which tokio doesn't expose.
+socket2            = { version = "0.6", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc               = "0.2"

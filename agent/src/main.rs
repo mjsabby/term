@@ -11,6 +11,8 @@
 
 mod pty;
 mod session;
+#[cfg(feature = "ssh")]
+mod ssh;
 mod wsdial;
 
 use std::collections::HashMap;
@@ -100,6 +102,11 @@ struct AgentConfig {
     #[serde(default)]
     limits: ConfigLimits,
 
+    /// Optional embedded SSH server (builds with the `ssh` feature): every
+    /// SSH login becomes a term session, reachable from the web UI too.
+    #[serde(default)]
+    ssh: Option<ConfigSsh>,
+
     /// **Deprecated, ignored as of Phase 4.2** — the agent now manages
     /// sessions in-process and no longer wraps in tmux. Kept here so
     /// old `agent.toml` files still parse.
@@ -143,6 +150,28 @@ struct ConfigLimits {
     /// allowed; only brand-new sessions count against this. Default 64.
     #[serde(default)]
     max_sessions: Option<usize>,
+}
+
+/// `[ssh]` in agent.toml: the embedded SSH server (`ssh` feature).
+#[derive(Debug, Deserialize)]
+#[cfg_attr(not(feature = "ssh"), allow(dead_code))]
+pub(crate) struct ConfigSsh {
+    /// Listen address, e.g. "[::]:2222".
+    pub bind: String,
+    /// OpenSSH authorized_keys file; only `ecdsa-sha2-nistp384` keys
+    /// without options are used. Default: `~/.ssh/authorized_keys` of the
+    /// agent's user.
+    #[serde(default)]
+    pub authorized_keys: Option<PathBuf>,
+    /// P-384 host key (96 hex digits, tinysshd's format), generated on
+    /// first start. Default: `$STATE_DIRECTORY/ssh_host_key` under
+    /// systemd, else `%LOCALAPPDATA%\term-agent\ssh_host_key` (Windows) or
+    /// `~/.local/state/term-agent/ssh_host_key`.
+    #[serde(default)]
+    pub host_key: Option<PathBuf>,
+    /// Simultaneous SSH connections. Default 16.
+    #[serde(default)]
+    pub max_connections: Option<usize>,
 }
 
 /// Resolved limits — same fields as [`ConfigLimits`] but with defaults
@@ -291,6 +320,7 @@ async fn main() -> Result<()> {
     build_link_connector_from(&cfg.ca_path, &cert_chain, &key)
         .context("agent cert/key + ca_path are not usable for the post-quantum hub link")?;
 
+    let ssh_cfg = cfg.ssh;
     let resolved = Arc::new(ResolvedConfig {
         hub: cfg.hub,
         server_name,
@@ -344,6 +374,11 @@ async fn main() -> Result<()> {
                 gc_sessions.gc_pass().await;
             }
         });
+    }
+
+    // Independent of the hub link: SSH keeps working while the hub is down.
+    if let Some(ssh_cfg) = ssh_cfg {
+        start_ssh(ssh_cfg, sessions.clone());
     }
 
     // TLS connectors are rebuilt on every reconnect so a replaced
@@ -409,6 +444,24 @@ pub(crate) struct ResolvedConfig {
 
 pub(crate) fn is_ws_url(hub: &str) -> bool {
     hub.starts_with("ws://") || hub.starts_with("wss://")
+}
+
+/// Start the embedded SSH server. A broken `[ssh]` section is logged, not
+/// fatal: the hub link matters more.
+#[cfg(feature = "ssh")]
+fn start_ssh(cfg: ConfigSsh, sessions: Arc<session::SessionManager>) {
+    if let Err(e) = ssh::start(cfg, sessions) {
+        tracing::error!(error = format!("{e:#}"), "ssh server not started");
+    }
+}
+
+#[cfg(not(feature = "ssh"))]
+fn start_ssh(cfg: ConfigSsh, _sessions: Arc<session::SessionManager>) {
+    tracing::error!(
+        bind = %cfg.bind,
+        "agent.toml has [ssh], but this term-agent was built without SSH support; \
+         install a term-agent-ssh-* release binary"
+    );
 }
 
 fn load_roots(path: &Path, what: &str) -> Result<rustls::RootCertStore> {
@@ -664,6 +717,11 @@ where
                     });
                 }
                 (0, _)              => bail!("unexpected control-stream frame"),
+                (sid, Body::Open { .. }) if sid >= session::LOCAL_ATTACH_BASE => {
+                    // Reserved for the agent's own (SSH) attachments.
+                    warn!(sid, "hub opened a stream in the agent-local id range; refusing it");
+                    let _ = send_frame_to_hub(&write_tx, Frame::close(sid)).await;
+                }
                 (sid, Body::Open { session_id, initial_size }) => {
                     // Spawn a per-stream task that attaches to (or
                     // spawns) the session and pumps frames.

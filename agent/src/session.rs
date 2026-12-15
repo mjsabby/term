@@ -76,6 +76,11 @@ const DOWNLOAD_BROADCAST_CAP: usize = 32;
 pub type SessionId = String;
 pub type StreamId = u32;
 
+/// Attach ids at or above this are allocated in-process (the SSH server);
+/// hub stream ids, which the agent uses as attach ids, stay below it so
+/// the two can never collide in a session's attached set.
+pub const LOCAL_ATTACH_BASE: StreamId = 0x8000_0000;
+
 /// One terminal/control event broadcast from a Session to every
 /// attached stream. Download frames ride a separate channel
 /// ([`DownloadEvent`]) so their 1 MiB chunks don't inflate this
@@ -684,6 +689,13 @@ impl SessionManager {
     #[allow(dead_code)]
     pub async fn list(&self) -> Vec<Arc<Session>> {
         self.map.lock().await.values().cloned().collect()
+    }
+
+    /// The live (not exited) session `id`, if any.
+    #[cfg_attr(not(feature = "ssh"), allow(dead_code))]
+    pub async fn get(&self, id: &str) -> Option<Arc<Session>> {
+        let s = self.map.lock().await.get(id).cloned()?;
+        (!s.exited().await).then_some(s)
     }
 
     #[allow(dead_code)]

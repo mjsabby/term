@@ -71,6 +71,23 @@ shell       = "/bin/bash"
 ## (Legacy, ignored as of Phase 4.2: the agent no longer wraps in tmux.)
 # tmux        = "/usr/bin/tmux"
 
+## --- SSH server (term-agent-ssh-* builds only) -----------------------
+##
+## Every SSH login on this port is a term session owned by the agent: it
+## survives the SSH connection, shows up in the web UI (sessions panel,
+## restore bar), and `ssh -t … attach <id>` takes over a session a
+## browser tab opened. Commands: `ssh -p 2222 HOST [new [ID] | attach
+## [ID] | ls | kill ID]`.
+##
+## Keys are P-384 only (tinyssh): client keys from `ssh-keygen -t ecdsa
+## -b 384`, listed as `ecdsa-sha2-nistp384` lines without options. The
+## key exchange is ecdh-sha2-nistp384 — classical, unlike the hub link.
+# [ssh]
+# bind            = "[::]:2222"
+# authorized_keys = "/home/you/.ssh/authorized_keys"  # default: ~/.ssh/authorized_keys
+# host_key        = "/var/lib/term-agent/ssh_host_key" # default; generated on first start
+# max_connections = 16
+
 ## --- Resource limits (all optional; defaults shown) -----------------
 ##
 ## Tune these only if you know why. Defaults match what was hardcoded

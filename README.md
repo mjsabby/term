@@ -338,6 +338,53 @@ a stream-0 RPC to the agent (request_id + oneshot wait, 5s timeout)
 to ask for the live state — the hub doesn't cache, so what you see
 is what the agent has *right now*.
 
+### SSH into an agent
+
+An agent built with the `ssh` feature (release assets
+`term-agent-ssh-x86_64-*`) runs an SSH server, built on
+[tinyssh](https://github.com/mjsabby/tinyssh), in which every login is
+one of the agent's sessions. A session started over SSH survives the
+connection and appears in the web UI (sessions panel, restore bar); a
+session a browser tab started can be taken over with `attach`.
+
+```sh
+ssh -p 2222 HOST                   # new session, ssh-<random>
+ssh -t -p 2222 HOST attach         # the most recently detached session
+ssh -t -p 2222 HOST attach 3f9c2a1b   # e.g. a browser tab's session
+ssh -p 2222 HOST ls                # list sessions
+ssh -p 2222 HOST kill ID           # end one
+ssh -t -p 2222 HOST new build      # new session named "build"
+```
+
+Hanging up only detaches. Typing over SSH takes control back from a
+browser tab that took it (input that starts with an escape sequence,
+such as the replies a terminal sends by itself, doesn't); in the
+browser, `take` works as usual. When the shell exits, ssh exits. A
+client that vanishes without closing the connection is dropped by TCP
+keepalive within minutes.
+
+Setup:
+
+1. Install the `term-agent-ssh-*` binary as `term-agent`. It needs
+   x86-64 with VAES and VPCLMULQDQ (AMD Zen 3+, Intel Ice Lake+; on
+   Linux, `grep -wo vaes /proc/cpuinfo`). To build it yourself:
+   `RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"' cargo build --release -p term-agent --features ssh --target-dir target/ssh`
+2. Add `[ssh]` with `bind = "[::]:2222"` to `agent.toml` (see
+   `systemd/agent.toml.example`) and restart the agent. The host key
+   is generated on first start (`/var/lib/term-agent/ssh_host_key` under
+   systemd); its fingerprint is logged as `ssh host key`. On Windows,
+   allow the port through the firewall for `term-agent.exe`; the agent
+   runs at logon there, so SSH is up only while you are logged on.
+3. Keys are P-384 only: `ssh-keygen -t ecdsa -b 384`, then add the
+   `.pub` line to the agent user's `~/.ssh/authorized_keys` (or the
+   file `authorized_keys` names). Lines with options (`command=`,
+   `from=`, …) are ignored, and the file is re-read when it changes.
+
+Limits: the key exchange is `ecdh-sha2-nistp384`, which is classical
+(the hub link and browser TLS are post-quantum). Shell sessions only:
+no port or agent forwarding, `scp` or SFTP, and other commands are
+refused. The login name is ignored; sessions run as the agent's user.
+
 ## Install (one-host quick start)
 
 There are wrapper scripts under `scripts/` for the common paths.
@@ -722,7 +769,7 @@ sudo ./scripts/install-hub.sh   --domain … --email …  --clean --purge-data  
 .
 ├── Cargo.toml                 workspace
 ├── common/                    wire frame, store types, envelope, flock
-├── agent/                     term-agent binary
+├── agent/                     term-agent binary (src/ssh/: optional SSH server)
 ├── hub/
 │   ├── src/                   term-hub binary (SPA embedded via rust-embed)
 │   └── static/                index.html, app.js, style.css, vendor/xterm/

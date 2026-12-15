@@ -17,6 +17,11 @@ env:
   # Keep cold-build noise (compiled deps progress) out of step logs.
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: short
+  # term-agent's `ssh` feature (tinyssh) only compiles for x86-64 with
+  # these CPU features, so the SSH agent is a separate x86-64 build
+  # (`term-agent-ssh-*`, Zen 3+ / Ice Lake+); every other binary stays
+  # generic.
+  SSH_RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"'
 
 jobs:
   build:
@@ -31,6 +36,7 @@ jobs:
             artifact_ext: .exe
             debug_ext: .pdb
             run_tests: true
+            ssh: true
           - target: aarch64-pc-windows-msvc
             # `windows-11-arm` is GitHub's hosted ARM64 Windows runner
             # (public preview as of 2025). If it ever disappears or
@@ -46,6 +52,7 @@ jobs:
             artifact_ext: ''
             debug_ext: .dwp
             run_tests: true
+            ssh: true
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
             artifact_ext: ''
@@ -94,6 +101,25 @@ jobs:
         # in a follow-up). `--workspace` still runs all of them.
         run: cargo test --workspace --target ${{ matrix.target }}
 
+      - name: clippy + test (ssh agent)
+        # Linux only: it has `ssh` for the end-to-end test, and the
+        # Windows SSH build below still compiles everything. Separate
+        # target dir: the flags differ from the default build's.
+        if: matrix.ssh && contains(matrix.target, 'linux')
+        shell: bash
+        run: |
+          set -euo pipefail
+          export RUSTFLAGS="$SSH_RUSTFLAGS"
+          args=(-p term-agent --features ssh --target ${{ matrix.target }} --target-dir target/ssh)
+          cargo clippy "${args[@]}" --all-targets -- -D warnings
+          # Built for VAES and friends: run only on a runner that has them.
+          if grep -qw vaes /proc/cpuinfo && grep -qw vpclmulqdq /proc/cpuinfo; then
+            cargo test "${args[@]}"
+          else
+            echo "runner CPU lacks VAES/VPCLMULQDQ; ssh tests built, not run"
+            cargo test "${args[@]}" --no-run
+          fi
+
       - name: Configure SourceLink (Windows only)
         # Generate a Source Link mapping (https://aka.ms/sourcelink) so
         # PDBs ship with URLs that point WinDbg / Visual Studio at the
@@ -121,12 +147,23 @@ jobs:
       - name: build release
         run: cargo build --workspace --release --target ${{ matrix.target }}
 
+      - name: build release (ssh agent)
+        if: matrix.ssh
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keeps the Source Link flag set above on Windows.
+          export RUSTFLAGS="${RUSTFLAGS:-} $SSH_RUSTFLAGS"
+          cargo build --release -p term-agent --features ssh \
+            --target ${{ matrix.target }} --target-dir target/ssh
+
       - name: collect binaries
         shell: bash
         env:
           EXT: ${{ matrix.artifact_ext }}
           DBG_EXT: ${{ matrix.debug_ext }}
           TGT: ${{ matrix.target }}
+          SSH: ${{ matrix.ssh }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
@@ -165,6 +202,14 @@ jobs:
               exit 1
             fi
           done
+          if [[ "${SSH}" == "true" ]]; then
+            # Same naming scheme as above, with an `ssh` suffix.
+            cp "target/ssh/${TGT}/release/term-agent${EXT}" "artifacts/term-agent-ssh${EXT}"
+            case "${DBG_EXT}" in
+              .pdb) cp "target/ssh/${TGT}/release/term_agent.pdb" artifacts/term_agent_ssh.pdb ;;
+              *)    cp "target/ssh/${TGT}/release/term-agent${DBG_EXT}" "artifacts/term-agent-ssh${DBG_EXT}" ;;
+            esac
+          fi
           ls -la artifacts
 
       - name: upload artifacts
@@ -320,6 +365,8 @@ jobs:
           - Commit: ${GITHUB_SHA}
           - Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
           - Binaries: \`term-hub\`, \`term-agent\`, \`hub-admin\`, \`term-dl\`
+          - \`term-agent-ssh\` (x86_64 only): the agent with its SSH server
+            (\`[ssh]\` in agent.toml); needs AMD Zen 3+ / Intel Ice Lake+.
           - Targets: x86_64 / aarch64 × Linux (gnu) / Windows (msvc)
           - Debug symbols ship alongside each binary: \`.pdb\` on Windows
             (with Source Link to this commit), \`.dwp\` on Linux.

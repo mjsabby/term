@@ -1,126 +1,52 @@
 # Plan
 
-## 📐 Phase 5 — SSH gateway via tinyssh (design, not started)
+## ✅ Phase 5 — SSH into agents via tinyssh (just shipped)
 
-Goal: `ssh` to any machine *through the hub* and land in the same
-persistent agent sessions the browser uses, so a session moves freely
-between SSH clients and browser tabs — start in a terminal, continue in
-the browser, or rerun the same `ssh` command after a dropped connection.
+Goal: `ssh` straight to a machine and land in one of its agent's
+sessions, so a session moves between SSH and the browser in both
+directions.
 
-### Why it fits
-
-- The agent already is the session server (PTY + scrollback ring +
-  controller/viewer model), and the hub already maps one client to one
-  mux stream: `AgentLink::open_stream()` → `StreamSink`/`StreamSource`;
-  dropping them sends `Close`, which *detaches* (the shell keeps
-  running).
-- [mjsabby/tinyssh](https://github.com/mjsabby/tinyssh) has a sans-IO
-  core: the driver feeds socket bytes in and gets
-  `Event::Spawn(SpawnRequest { user, command, pty })`,
-  `Event::Resize(WinSize)` and `Event::Hangup`, plus `stdin()` /
-  `output()` / `exited()`. Instead of spawning a process, the driver
-  attaches the channel to a term session.
-
-### Shape
-
-New `hub/src/ssh/` behind a cargo feature `ssh`; one tokio task per
-connection driving tinyssh's `Arena` + `Connection`.
-
-```toml
-[ssh]
-bind = "[::]:2222"
-```
-
-| tinyssh | agent stream |
-|---|---|
-| `Spawn { pty: Some(p) }` | `open_stream()`, `Open(session, p.size.rows, p.size.cols)`, `TakeControl` |
-| `stdin()` | `Data` (≤ 64 KiB/frame), then `stdin_consumed(n)` |
-| agent `Data` | `output(false, …)` within `output_room()`; stop reading the stream while full |
-| `Resize(ws)` | `Resize(rows, cols)` |
-| agent `ControllerChanged(OTHER)` | OSC 2 title: "viewing — type to take control" |
-| `Hangup`, EOF, error | drop sink + source → `Close` (detach) |
-| agent `Close` (shell exited) | `exited(0)`, close the channel |
-| `Paste*` / `Download*` | ignored (browser-only) |
-
-The per-agent stream cap (`MAX_STREAMS_PER_AGENT`) is shared with
-browser tabs. SSH attaches count in `attached`, so the SPA's restore bar
-won't offer sessions an SSH client is using.
-
-### Addressing
-
-SSH user name = machine id, optionally `+session` (`+` is outside both
-id alphabets, `[A-Za-z0-9_-]`, so parsing is unambiguous):
-
-- `ssh -p 2222 threadripper@term.muks.dev` — new session with a random
-  id, announced once on connect: `term: threadripper session 3f9c2a1b —
-  resume with ssh -p 2222 threadripper+3f9c2a1b@term.muks.dev`.
-- `ssh -p 2222 threadripper+build@term.muks.dev` — attach to `build`,
-  creating it if missing (`Open`'s existing semantics).
-- `exec` without a pty: `ls` (live sessions, as in the sessions panel)
-  and `kill <id>`.
-- `~/.ssh/config`: `Host tr` / `HostName term.muks.dev` / `Port 2222` /
-  `User threadripper`, then `ssh tr`.
-
-### Auth and keys
-
-- User keys are `ssh-ed25519` only (tinyssh). `<data_dir>/ssh-keys.json`
-  is managed by `hub-admin add-ssh-key --label laptop [--machines a,b]
-  '<authorized_keys line>'`, `list-ssh-keys` and `remove-ssh-key`, with
-  the issued-certs pattern (flock, atomic write, fchown to the data_dir
-  owner). The hub re-reads it periodically, so removals apply without a
-  restart. tinyssh's `Authorizer` closure checks the key; the per-key
-  machine allowlist is checked once the user name is parsed.
-- Host key: 32-byte seed in `<data_dir>/ssh-host.key` (0600, hub user),
-  generated on first start; `hub-admin ssh-host-key` prints the
-  `known_hosts` line to pin.
-- Log key label + fingerprint, peer, machine, session, attach/detach.
-
-### Controller model
-
-SSH has no pill UI: attaching sends `TakeControl`; when another client
-takes control the bridge updates the terminal title, and the next
-keystroke takes control back before it is forwarded. The browser keeps
-its explicit take/release. (Alternative: a read-only `view` command.)
-
-### Constraints and risks
-
-1. **Not post-quantum** on the client ↔ hub hop: tinyssh only offers
-   `curve25519-sha256`, while the rest of term is PQ (browser hybrid
-   ML-KEM, agent link SecP384r1MLKEM1024 + ML-DSA-87). Fix in tinyssh:
-   add `mlkem768x25519-sha256` (OpenSSH 9.9+, the default since 10.0).
-2. **Weaker auth than passkeys**: file-based Ed25519 keys without user
-   verification. Mitigate with per-key machine allowlists; later add
-   `sk-ssh-ed25519@openssh.com` (FIDO2) to tinyssh so hardware keys and
-   passkey providers work for SSH too.
-3. **CPU**: tinyssh is x86-64 only and requires VAES, VPCLMULQDQ,
-   SHA-NI and ADX at compile time (global `RUSTFLAGS`, no run-time
-   fallback). Ship SSH as extra x86-64 hub artifacts
-   (`term-hub-ssh-…`); the default artifacts stay generic and aarch64
-   stays SSH-less.
-4. **Feature subset**: interactive shells only — no port or agent
-   forwarding, SFTP or `scp`; files keep using paste / `term-dl`.
-5. **Replay size**: attach replays up to 8 MiB of scrollback, which is
-   slow over a poor link; an `Open` variant with a replay cap would help.
-6. Existing OpenSSH (`sshd`) sessions can't be moved in; only sessions
-   started through the gateway are movable.
-7. New internet-facing port: tinyssh bounds connections, auth attempts
-   and login time; add per-IP rate limiting and `term_ssh_*` metrics.
+- `term-agent` feature `ssh` (git dependency on
+  [mjsabby/tinyssh](https://github.com/mjsabby/tinyssh) `main`) and
+  `[ssh]` in `agent.toml`: `bind`, `authorized_keys` (default
+  `~/.ssh/authorized_keys`; option-free `ecdsa-sha2-nistp384` lines only,
+  re-read on change), `host_key` (tinysshd's hex format; generated in
+  systemd's `StateDirectory=term-agent`), `max_connections`.
+- `agent/src/ssh/bridge.rs` drives tinyssh's sans-IO `Connection` like
+  tinyssh's own server loop, but attaches the channel to a
+  `session::Session` instead of spawning a process: `Spawn` → attach
+  (scrollback, then live output, paced by `output_room()` with lagging
+  clients skipping ahead), `stdin()` → `write_input_from` (taking control
+  back from a browser first), `Resize` → `resize_for`, `Hangup` / EOF →
+  detach, session `Closed` → `exited(0)`.
+- Commands: none / `new [ID]` (new session, `ssh-<random>` by default),
+  `attach [ID]` (none = most recently detached), `ls`, and ending a
+  session by id.
+- SSH attach ids come from the top half of the `u32` range
+  (`LOCAL_ATTACH_BASE`); hub stream ids, which the agent uses as attach
+  ids, stay below it, and the agent refuses hub streams above it.
+- Release: CI builds `term-agent-ssh-x86_64-{unknown-linux-gnu,pc-windows-msvc}`
+  with tinyssh's `RUSTFLAGS` (x86-64-v3 + AES/PCLMULQDQ/VAES/VPCLMULQDQ,
+  `p384_backend="fiat"`): Zen 3+ / Ice Lake+ only. The default agent
+  binaries and aarch64 are unchanged.
+- Tests: key parsing against `ssh-keygen` output, command parsing, and an
+  end-to-end test driving the server with the system OpenSSH client
+  (refused key, taking over a "browser" session with its scrollback,
+  hang-up detaches, `attach`, `ls`, ending a session, a login exiting
+  the shell).
 
 ### Later
 
-- The same bridge inside the agent (`ssh_bind` in `agent.toml`) for
-  direct LAN access, attaching in-process to `SessionManager`.
-- Carry the shell's exit status in `Close` for an accurate
-  `exit-status`.
+- Post-quantum key exchange: tinyssh offers only `ecdh-sha2-nistp384`;
+  `mlkem768x25519-sha256` (OpenSSH 9.9+, the default since 10.0) would
+  match the hub link.
+- The shell's exit status in `SessionEvent::Closed` (ssh reports 0).
+- A replay cap for attaching over slow links (scrollback is up to 8 MiB).
+- A hub-side SSH gateway (`ssh machine+session@hub`) for machines with
+  no reachable inbound port, reusing `bridge.rs` over
+  `AgentLink::open_stream()`.
 
-### Open questions
-
-- Port 2222, or 22 on a dedicated address? Is `machine+session` the
-  right user-name syntax?
-- Take control on keystroke, or an explicit escape sequence?
-- Which tinyssh additions first: ML-KEM key exchange or FIDO2 keys?
-
-## ✅ Phase 4.9 — Restore detached sessions; hub install fixes (just shipped)
+## ✅ Phase 4.9 — Restore detached sessions; hub install fixes (shipped)
 
 - SPA: a visit without a `#…` fragment asks every connected agent for
   its sessions and shows a `restore` bar for the ones no tab is attached
