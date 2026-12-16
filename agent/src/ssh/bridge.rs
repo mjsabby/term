@@ -33,7 +33,10 @@ pub struct Ctx {
 /// Serves one client until it disconnects. Its session (if any) is
 /// detached, never killed.
 pub async fn serve(stream: TcpStream, peer: SocketAddr, ctx: &Ctx) -> Result<(), Error> {
-    let _ = stream.set_nodelay(true);
+    // TCP_NODELAY, and keepalive: a client that vanished without closing
+    // (sleep, an expired NAT entry) is dropped, freeing its slot and
+    // detaching its session.
+    tinyssh::configure_stream(&stream)?;
     let mut arena = Arena::new(ctx.config);
     let (memory, _) = arena.split();
     let mut conn = Connection::new(ctx.config, memory)?;

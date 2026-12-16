@@ -12,19 +12,12 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 use tracing::{debug, error, info};
 
 use crate::ConfigSsh;
 use crate::session::SessionManager;
 
 const DEFAULT_MAX_CONNECTIONS: usize = 16;
-/// TCP keepalive: idle time before the first probe, and the gap between
-/// probes. A client that vanished without closing its connection (sleep,
-/// an expired NAT entry) is dropped within minutes, which frees its slot
-/// and detaches its session.
-const KEEPALIVE_TIME: Duration = Duration::from_secs(60);
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Loads the keys, then listens in the background.
 pub fn start(cfg: ConfigSsh, sessions: Arc<SessionManager>) -> Result<()> {
@@ -39,12 +32,11 @@ pub fn start(cfg: ConfigSsh, sessions: Arc<SessionManager>) -> Result<()> {
         .or_else(keys::default_authorized_keys_path)
         .ok_or_else(|| anyhow!("no home directory; set [ssh] authorized_keys"))?;
     let authorized = keys::AuthorizedKeysFile::open(authorized_path)?;
-    let max = cfg
+    let mut config = tinyssh::Config::new(host_key, authorized);
+    config.max_connections = cfg
         .max_connections
         .unwrap_or(DEFAULT_MAX_CONNECTIONS)
         .max(1);
-    let mut config = tinyssh::Config::new(host_key, authorized);
-    config.max_connections = max;
     let config: &'static tinyssh::Config = Box::leak(Box::new(config));
     info!(
         path = %host_key_path.display(),
@@ -58,7 +50,7 @@ pub fn start(cfg: ConfigSsh, sessions: Arc<SessionManager>) -> Result<()> {
             Ok(listener) => listener,
             Err(e) => return error!(%bind, error = %e, "ssh server not started: bind failed"),
         };
-        serve(listener, config, max, sessions).await;
+        serve(listener, config, sessions).await;
     });
     Ok(())
 }
@@ -85,11 +77,10 @@ async fn bind_listener(addr: &str) -> std::io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-/// Accepts connections forever, at most `max` at a time.
+/// Accepts connections forever, at most `config.max_connections` at a time.
 async fn serve(
     listener: TcpListener,
     config: &'static tinyssh::Config,
-    max: usize,
     sessions: Arc<SessionManager>,
 ) {
     let port = listener.local_addr().map(|a| a.port()).unwrap_or_default();
@@ -99,7 +90,6 @@ async fn serve(
         config,
         port,
     });
-    let slots = Arc::new(Semaphore::new(max));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
@@ -109,19 +99,13 @@ async fn serve(
                 continue;
             }
         };
-        let Ok(slot) = slots.clone().try_acquire_owned() else {
+        let Some(admission) = config.admit() else {
             debug!(%peer, "ssh connection refused: connection limit reached");
             continue;
         };
-        let keepalive = socket2::TcpKeepalive::new()
-            .with_time(KEEPALIVE_TIME)
-            .with_interval(KEEPALIVE_INTERVAL);
-        if let Err(e) = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
-            debug!(%peer, error = %e, "ssh: could not enable TCP keepalive");
-        }
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let _slot = slot;
+            let _admission = admission;
             match bridge::serve(stream, peer, &ctx).await {
                 Ok(()) => debug!(%peer, "ssh connection closed"),
                 Err(e) => info!(%peer, error = %e, "ssh connection ended"),
@@ -150,9 +134,12 @@ mod tests {
     }
 
     impl Fixture {
-        fn ssh(&self, key: &str, tty: bool, command: &[&str]) -> Command {
+        /// `options` go first, so `-v` wins over `LogLevel=ERROR`.
+        fn ssh(&self, key: &str, options: &[&str], command: &[&str]) -> Command {
             let mut cmd = Command::new("ssh");
-            cmd.args(["-F", "/dev/null", "-i"])
+            cmd.args(["-F", "/dev/null"])
+                .args(options)
+                .arg("-i")
                 .arg(self.dir.join(key))
                 .args(["-p", &self.port.to_string()])
                 .args([
@@ -162,7 +149,6 @@ mod tests {
                     "UserKnownHostsFile=/dev/null",
                 ])
                 .args(["-o", "BatchMode=yes", "-o", "LogLevel=ERROR"])
-                .args(if tty { &["-tt"][..] } else { &["-T"][..] })
                 .arg("tester@127.0.0.1")
                 .args(command)
                 .stdin(Stdio::piped())
@@ -173,7 +159,7 @@ mod tests {
         }
 
         async fn run(&self, command: &[&str]) -> (i32, String) {
-            let out = self.ssh("id", false, command).output().await.unwrap();
+            let out = self.ssh("id", &["-T"], command).output().await.unwrap();
             let text = String::from_utf8_lossy(&out.stdout).into_owned();
             (out.status.code().unwrap_or(-1), text)
         }
@@ -222,12 +208,13 @@ mod tests {
         std::fs::copy(dir.join("id.pub"), dir.join("authorized_keys")).unwrap();
         let host_key = keys::load_or_create_host_key(&dir.join("host_key")).unwrap();
         let authorized = keys::AuthorizedKeysFile::open(dir.join("authorized_keys")).unwrap();
-        let config: &'static tinyssh::Config =
-            Box::leak(Box::new(tinyssh::Config::new(host_key, authorized)));
+        let mut config = tinyssh::Config::new(host_key, authorized);
+        config.max_connections = 4;
+        let config: &'static tinyssh::Config = Box::leak(Box::new(config));
         let sessions = SessionManager::new("/bin/sh".into(), crate::Limits::default());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        tokio::spawn(serve(listener, config, 4, sessions.clone()));
+        tokio::spawn(serve(listener, config, sessions.clone()));
         Some(Fixture {
             dir,
             port,
@@ -248,13 +235,30 @@ mod tests {
         let Some(fx) = fixture().await else { return };
 
         // Only authorized keys get in.
-        let refused = fx.ssh("other", false, &["ls"]).output().await.unwrap();
+        let refused = fx.ssh("other", &["-T"], &["ls"]).output().await.unwrap();
         assert_eq!(
             refused.status.code(),
             Some(255),
             "an unlisted key must be refused"
         );
         assert_eq!(fx.run(&["ls"]).await, (0, "no sessions\n".into()));
+
+        // Clients that offer the post-quantum hybrid (OpenSSH 9.9+) get it.
+        let kex = std::process::Command::new("ssh")
+            .args(["-Q", "kex"])
+            .output()
+            .unwrap();
+        if String::from_utf8_lossy(&kex.stdout)
+            .lines()
+            .any(|m| m == "mlkem768x25519-sha256")
+        {
+            let out = fx.ssh("id", &["-v", "-T"], &["ls"]).output().await.unwrap();
+            let log = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                log.contains("kex: algorithm: mlkem768x25519-sha256"),
+                "{log}"
+            );
+        }
 
         // A session a browser tab started (hub stream 1) and left.
         let web = fx
@@ -268,7 +272,10 @@ mod tests {
         web.detach(1).await;
 
         // ssh takes it over: scrollback first, then live input.
-        let mut child = fx.ssh("id", true, &["attach", "web-1"]).spawn().unwrap();
+        let mut child = fx
+            .ssh("id", &["-tt"], &["attach", "web-1"])
+            .spawn()
+            .unwrap();
         let mut seen = String::new();
         assert!(
             read_until(&mut child, &mut seen, "from-web-42").await,
@@ -309,7 +316,7 @@ mod tests {
         assert!(fx.sessions.get("web-1").await.is_some());
 
         // `attach` without an id picks the most recently detached session.
-        let mut child = fx.ssh("id", true, &["attach"]).spawn().unwrap();
+        let mut child = fx.ssh("id", &["-tt"], &["attach"]).spawn().unwrap();
         let mut seen = String::new();
         assert!(
             read_until(&mut child, &mut seen, "via-ssh-25").await,
@@ -332,7 +339,7 @@ mod tests {
         assert_eq!(fx.run(&["uptime"]).await.0, 2);
 
         // A plain login starts a new session; exiting the shell ends ssh.
-        let mut child = fx.ssh("id", true, &[]).spawn().unwrap();
+        let mut child = fx.ssh("id", &["-tt"], &[]).spawn().unwrap();
         let mut seen = String::new();
         assert!(
             read_until(&mut child, &mut seen, "term: session ssh-").await,

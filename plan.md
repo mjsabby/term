@@ -25,21 +25,24 @@ directions.
 - SSH attach ids come from the top half of the `u32` range
   (`LOCAL_ATTACH_BASE`); hub stream ids, which the agent uses as attach
   ids, stay below it, and the agent refuses hub streams above it.
+- tinyssh #3 and #4 (`6a9f04d`): the post-quantum `mlkem768x25519-sha256`
+  key exchange (OpenSSH 9.9+ picks it; older clients get
+  `ecdh-sha2-nistp384`), and APIs term uses instead of its own copies:
+  `configure_stream` (TCP_NODELAY + keepalive, so vanished clients are
+  dropped and their sessions detached), `Config::admit` (connection
+  slots) and `PublicKey::{blob, from_blob}` (OpenSSH key blobs).
 - Release: CI builds `term-agent-ssh-x86_64-{unknown-linux-gnu,pc-windows-msvc}`
   with tinyssh's `RUSTFLAGS` (x86-64-v3 + AES/PCLMULQDQ/VAES/VPCLMULQDQ,
-  `p384_backend="fiat"`): Zen 3+ / Ice Lake+ only. The default agent
-  binaries and aarch64 are unchanged.
+  `p384_backend="fiat"`, `curve25519_dalek_backend="fiat"`): Zen 3+ /
+  Ice Lake+ only. The default agent binaries and aarch64 are unchanged.
 - Tests: key parsing against `ssh-keygen` output, command parsing, and an
   end-to-end test driving the server with the system OpenSSH client
   (refused key, taking over a "browser" session with its scrollback,
   hang-up detaches, `attach`, `ls`, ending a session, a login exiting
-  the shell).
+  the shell, and the hybrid key exchange when the client offers it).
 
 ### Later
 
-- Post-quantum key exchange: tinyssh offers only `ecdh-sha2-nistp384`;
-  `mlkem768x25519-sha256` (OpenSSH 9.9+, the default since 10.0) would
-  match the hub link.
 - The shell's exit status in `SessionEvent::Closed` (ssh reports 0).
 - A replay cap for attaching over slow links (scrollback is up to 8 MiB).
 - A hub-side SSH gateway (`ssh machine+session@hub`) for machines with

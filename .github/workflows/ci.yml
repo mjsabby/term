@@ -21,7 +21,7 @@ env:
   # these CPU features, so the SSH agent is a separate x86-64 build
   # (`term-agent-ssh-*`, Zen 3+ / Ice Lake+); every other binary stays
   # generic.
-  SSH_RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"'
+  SSH_RUSTFLAGS: '-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat" --cfg curve25519_dalek_backend="fiat"'
 
 jobs:
   build:

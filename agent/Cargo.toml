@@ -14,7 +14,7 @@ path = "src/main.rs"
 ## Embedded SSH server (tinyssh): with `[ssh]` in agent.toml, every SSH
 ## login is a term session, reachable from the web UI too. tinyssh only
 ## builds for x86-64 with VAES/VPCLMULQDQ (Zen 3+, Ice Lake+) and needs
-##   RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"'
+##   RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat" --cfg curve25519_dalek_backend="fiat"'
 ssh = ["dep:tinyssh", "dep:sha2", "dep:socket2"]
 
 [dependencies]

@@ -222,6 +222,7 @@ post-quantum session.
 | Agent ↔ hub (`agent_bind` and `/agent/connect`) | TLS 1.3 only, **SecP384r1MLKEM1024** only (hybrid P-384 + ML-KEM-1024), AES-256-GCM only; classical clients are refused | **ML-DSA-87** (FIPS 204) for the agent CA, every agent cert, and the hub's agent-link cert; nothing else is accepted |
 | Browser ↔ hub (`tls = "acme"` / `"files"`) | TLS 1.3 only; **X25519MLKEM768** (also SecP256r1MLKEM768, SecP384r1MLKEM1024). `tls_pq = "require"` (default) refuses classical-only browsers; `"prefer"` falls back to X25519 / P-384 / P-256 | ECDSA **P-384** from Let's Encrypt (built-in ACME client; the account key is P-384 too) / your files (prefer P-384) |
 | Through a perimeter (Dev Tunnel, SSO proxy) | Outer hop: whatever the perimeter negotiates (Microsoft Dev Tunnels: classical X25519 only). Agents: the inner hub link above, end to end | — |
+| SSH ↔ agent (`[ssh]`, `term-agent-ssh` builds) | **mlkem768x25519-sha256** (hybrid ML-KEM-768 + X25519; OpenSSH 9.9+ picks it by default), else `ecdh-sha2-nistp384` for older clients; `aes128-gcm@openssh.com` | `ecdsa-sha2-nistp384` host and user keys |
 
 Why the browser certificate isn't post-quantum: ML-KEM is a key
 exchange, not a certificate algorithm, and no browser or public CA
@@ -361,14 +362,14 @@ browser tab that took it (input that starts with an escape sequence,
 such as the replies a terminal sends by itself, doesn't); in the
 browser, `take` works as usual. When the shell exits, ssh exits. A
 client that vanishes without closing the connection is dropped by TCP
-keepalive within minutes.
+keepalive after about 90 seconds.
 
 Setup:
 
 1. Install the `term-agent-ssh-*` binary as `term-agent`. It needs
    x86-64 with VAES and VPCLMULQDQ (AMD Zen 3+, Intel Ice Lake+; on
    Linux, `grep -wo vaes /proc/cpuinfo`). To build it yourself:
-   `RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat"' cargo build --release -p term-agent --features ssh --target-dir target/ssh`
+   `RUSTFLAGS='-C target-cpu=x86-64-v3 -C target-feature=+aes,+pclmulqdq,+vaes,+vpclmulqdq --cfg p384_backend="fiat" --cfg curve25519_dalek_backend="fiat"' cargo build --release -p term-agent --features ssh --target-dir target/ssh`
 2. Add `[ssh]` with `bind = "[::]:2222"` to `agent.toml` (see
    `systemd/agent.toml.example`) and restart the agent. The host key
    is generated on first start (`/var/lib/term-agent/ssh_host_key` under
@@ -380,10 +381,11 @@ Setup:
    file `authorized_keys` names). Lines with options (`command=`,
    `from=`, …) are ignored, and the file is re-read when it changes.
 
-Limits: the key exchange is `ecdh-sha2-nistp384`, which is classical
-(the hub link and browser TLS are post-quantum). Shell sessions only:
-no port or agent forwarding, `scp` or SFTP, and other commands are
-refused. The login name is ignored; sessions run as the agent's user.
+The key exchange is post-quantum (`mlkem768x25519-sha256`) with
+OpenSSH 9.9 and later; older clients get `ecdh-sha2-nistp384`. Shell
+sessions only: no port or agent forwarding, `scp` or SFTP, and other
+commands are refused. The login name is ignored; sessions run as the
+agent's user.
 
 ## Install (one-host quick start)
 

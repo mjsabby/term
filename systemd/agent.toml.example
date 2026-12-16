@@ -81,7 +81,8 @@ shell       = "/bin/bash"
 ##
 ## Keys are P-384 only (tinyssh): client keys from `ssh-keygen -t ecdsa
 ## -b 384`, listed as `ecdsa-sha2-nistp384` lines without options. The
-## key exchange is ecdh-sha2-nistp384 — classical, unlike the hub link.
+## key exchange is post-quantum (mlkem768x25519-sha256) with OpenSSH 9.9+,
+## ecdh-sha2-nistp384 with older clients.
 # [ssh]
 # bind            = "[::]:2222"
 # authorized_keys = "/home/you/.ssh/authorized_keys"  # default: ~/.ssh/authorized_keys

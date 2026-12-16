@@ -15,54 +15,19 @@ use tracing::{info, warn};
 
 /// The only key type tinyssh accepts.
 pub const KEY_TYPE: &str = "ecdsa-sha2-nistp384";
-const CURVE: &str = "nistp384";
-const POINT_LEN: usize = 97;
 const SCALAR_LEN: usize = 48;
-
-/// SSH wire encoding: string type, string curve, string point.
-fn key_blob(key: &PublicKey) -> Vec<u8> {
-    let point: &[u8] = key.as_bytes();
-    let mut blob = Vec::new();
-    for part in [KEY_TYPE.as_bytes(), CURVE.as_bytes(), point] {
-        let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
-        blob.extend_from_slice(&len.to_be_bytes());
-        blob.extend_from_slice(part);
-    }
-    blob
-}
 
 /// `ecdsa-sha2-nistp384 AAAA…`, as in a `.pub` or `known_hosts` file.
 pub fn openssh_public(key: &PublicKey) -> String {
-    format!("{KEY_TYPE} {}", STANDARD.encode(key_blob(key)))
+    format!("{KEY_TYPE} {}", STANDARD.encode(key.blob()))
 }
 
 /// `SHA256:…`, the fingerprint `ssh` shows when it first connects.
 pub fn fingerprint(key: &PublicKey) -> String {
     format!(
         "SHA256:{}",
-        STANDARD_NO_PAD.encode(Sha256::digest(key_blob(key)))
+        STANDARD_NO_PAD.encode(Sha256::digest(key.blob()))
     )
-}
-
-/// The next SSH `string` in `buf`.
-fn take_string<'a>(buf: &mut &'a [u8]) -> Option<&'a [u8]> {
-    let (len, rest) = buf.split_first_chunk::<4>()?;
-    let (value, rest) = rest.split_at_checked(usize::try_from(u32::from_be_bytes(*len)).ok()?)?;
-    *buf = rest;
-    Some(value)
-}
-
-/// A P-384 public key from its OpenSSH blob.
-fn parse_blob(mut blob: &[u8]) -> Option<PublicKey> {
-    if take_string(&mut blob)? != KEY_TYPE.as_bytes() || take_string(&mut blob)? != CURVE.as_bytes()
-    {
-        return None;
-    }
-    let point = <&[u8; POINT_LEN]>::try_from(take_string(&mut blob)?).ok()?;
-    if !blob.is_empty() {
-        return None;
-    }
-    PublicKey::from_bytes(point)
 }
 
 /// The usable keys in `authorized_keys` text, and how many lines were
@@ -78,9 +43,10 @@ pub fn parse_authorized_keys(text: &str) -> (Vec<PublicKey>, usize) {
         }
         let mut fields = line.split_ascii_whitespace();
         let key = match (fields.next(), fields.next()) {
-            (Some(KEY_TYPE), Some(b64)) => {
-                STANDARD.decode(b64).ok().and_then(|blob| parse_blob(&blob))
-            }
+            (Some(KEY_TYPE), Some(b64)) => STANDARD
+                .decode(b64)
+                .ok()
+                .and_then(|blob| PublicKey::from_blob(&blob)),
             _ => None,
         };
         match key {
